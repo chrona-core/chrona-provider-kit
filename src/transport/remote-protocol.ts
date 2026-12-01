@@ -1,0 +1,29 @@
+import { z } from "zod";
+import { runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema } from "@chrona/contracts/steward";
+
+export const operationId = z.string().regex(/^[\w-]{1,128}$/);
+export const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const toolName = z.string().regex(/^m_[\w-]{1,62}$/);
+const callId = z.string().min(1).max(200);
+// Only data needed by the remote driver crosses the network. Local paths,
+// callback handles and tool-delegation references stay on the bridge.
+export const remoteRun = runtimeStartSchema.pick({ prompt: true, systemPrompt: true, deadline: true,
+  sessionId: true, model: true, providerOptions: true }).extend({
+  operationId, contextKey: sha256, tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
+}).strict();
+export const remoteStart = z.object({ digest: sha256, run: remoteRun }).strict();
+export const remoteHealth = runtimeHealthSchema.extend({ hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1) }).strict();
+export const remoteOutcome = runtimeOutcomeSchema.omit({ stopEvidence: true }).strict();
+export const transcriptItem = runtimeTranscriptSchema.element;
+export const remoteEvent = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("transcript_item"), item: transcriptItem }).strict(),
+  z.object({ kind: z.literal("live_partial"), text: z.string() }).strict(),
+  z.object({ kind: z.literal("tool_call"), callId, name: toolName, args: z.record(z.string(), z.json()), key: z.string().min(1).max(200), timeoutSeconds: z.number().int().min(1).max(86_430).optional() }).strict(),
+  z.object({ kind: z.literal("settled"), outcome: remoteOutcome }).strict(),
+]);
+export const sequence = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+export const eventFrame = z.object({ seq: sequence.positive(), event: remoteEvent }).strict();
+export const remoteStatus = z.object({ operationId, outcome: remoteOutcome.nullable(), failure: z.boolean() }).strict();
+export const injectInput = z.object({ message: z.string().min(1).max(2 * 1024 * 1024) }).strict();
+const toolReply = z.union([z.object({ output: z.json() }).strict(), z.object({ error: z.string().max(2000) }).strict()]);
+export const toolResultInput = z.object({ callId, result: toolReply }).strict();

@@ -1,0 +1,52 @@
+import { providerModelsV1 } from "@chrona/contracts/steward";
+import { z } from "zod";
+import { digestOf, ProviderError } from "../shell/operations";
+import { eventFrame, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
+
+export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
+  async function request(path: string, payload?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) {
+    const timeout = AbortSignal.timeout(options?.timeoutMs ?? 5000);
+    const signal = options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+    const response = await transport(`${endpoint}/v1/${path}`, {
+      method: payload === undefined ? "GET" : "POST", redirect: "error", signal,
+      headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+    });
+    if (response.ok) return response;
+    await response.body?.cancel();
+    if (response.status === 400) throw new ProviderError("invalid", "Remote daemon rejected the request");
+    if (response.status === 413) throw new ProviderError("invalid", "Request exceeds the remote daemon body limit");
+    if (response.status === 401) throw new ProviderError("invalid", "Remote daemon rejected its credential");
+    if (response.status === 429) throw new ProviderError("capacity", "Remote daemon is at capacity");
+    if (response.status === 404) throw new ProviderError("not_found", "Remote operation was not found");
+    if (response.status === 409) throw new ProviderError("conflict", "Remote operation conflicts with an existing request");
+    throw new ProviderError("unknown", `Remote daemon returned HTTP ${response.status}`);
+  }
+  return {
+    async health() { return remoteHealth.parse(await (await request("health")).json()); },
+    async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
+    async start(run: z.infer<typeof remoteRun>) {
+      return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
+    },
+    async events(id: string, after: number, options?: { waitMs?: number; signal?: AbortSignal }) {
+      const waitMs = options?.waitMs ?? 0;
+      const query = waitMs > 0 ? `afterSeq=${after}&waitMs=${waitMs}` : `afterSeq=${after}`;
+      const response = await request(`operations/${id}/events?${query}`, undefined, {
+        timeoutMs: Math.max(5000, waitMs + 5000), signal: options?.signal,
+      });
+      if (!response.headers.get("content-type")?.startsWith("text/event-stream")) throw new ProviderError("unknown", "Remote daemon sent an invalid event response");
+      return (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map((line, index) => {
+        const frame = eventFrame.parse(JSON.parse(line.slice(6)));
+        if (frame.seq !== after + index + 1) throw new ProviderError("unknown", "Remote event sequence is discontinuous");
+        return frame;
+      });
+    },
+    async status(id: string) { return remoteStatus.parse(await (await request(`operations/${id}/status`)).json()); },
+    async abort(id: string) { return z.object({ requested: z.literal(true) }).parse(await (await request(`operations/${id}/abort`, {})).json()); },
+    async release(id: string) { return z.object({ released: z.literal(true) }).parse(await (await request(`operations/${id}/release`, {})).json()); },
+    async inject(id: string, message: string) { return z.object({ accepted: z.literal(true) }).parse(await (await request(`operations/${id}/inject`, { message })).json()); },
+    async toolResult(id: string, result: z.infer<typeof toolResultInput>) {
+      return z.object({ accepted: z.literal(true) }).parse(await (await request(`operations/${id}/tool-result`, result)).json());
+    },
+  };
+}

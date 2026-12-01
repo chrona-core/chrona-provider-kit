@@ -1,0 +1,24 @@
+import { z } from "zod";
+import type { remoteRun, remoteEvent, remoteOutcome, remoteHealth, toolResultInput } from "./transport/remote-protocol";
+
+export type RemoteRun = z.infer<typeof remoteRun>;
+export type RemoteEvent = z.infer<typeof remoteEvent>;
+export type RemoteOutcome = z.infer<typeof remoteOutcome>;
+export type RemoteHealth = z.infer<typeof remoteHealth>;
+export type ToolResult = z.infer<typeof toolResultInput>["result"];
+const json = z.json();
+export type Json = z.infer<typeof json>;
+
+export interface AgentSession {
+  done: Promise<RemoteOutcome>;
+  inject(message: string): Promise<void>;
+  abort(): Promise<void>;
+  toolResult(callId: string, result: ToolResult): Promise<void>;
+}
+
+export interface AgentDriver {
+  health(): Promise<RemoteHealth>;
+  listModels(cursor?: string): Promise<Json>;
+  recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
+  startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: () => void): Promise<AgentSession>;
+}

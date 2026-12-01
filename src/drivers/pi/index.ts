@@ -1,0 +1,132 @@
+import { randomUUID } from "node:crypto";
+import { hostname, platform } from "node:os";
+import { createPiProvider, readPiTranscript, type PiProviderOptions } from "../../../../chrona-module-pi/adapter/src/pi-provider";
+import { piTranscriptPage } from "../../../../chrona-module-pi/adapter/src/pi-transcript";
+import { piModelCatalog } from "../../../../chrona-module-pi/adapter/src/pi-model-catalog";
+import { launchPiProcess } from "../../../../chrona-module-pi/adapter/src/pi-process";
+import type { AgentDriver, RemoteOutcome, ToolResult } from "../../driver";
+import { digestOf, ProviderError } from "../../shell/operations";
+import { localContext, localProcessLauncher } from "../../transport/local";
+
+async function scanCompleteTranscript(sessionDir: string, seen: Set<string>, cursor?: string, onItem?: (item: Awaited<ReturnType<typeof piTranscriptPage>>["items"][number]) => void) {
+  let nextCursor = cursor;
+  for (;;) {
+    let page: Awaited<ReturnType<typeof piTranscriptPage>>;
+    try { page = await piTranscriptPage({ sessionDir, limit: 300, ...(nextCursor ? { cursor: nextCursor } : {}) }); }
+    catch (error) {
+      if (nextCursor && error && typeof error === "object" && "code" in error && error.code === "cursor_expired") {
+        nextCursor = undefined;
+        continue;
+      }
+      throw error;
+    }
+    for (const item of page.items) {
+      if (item.id === "pi:transcript-tail-truncated" || (item.kind === "text" && item.partial)) continue;
+      if (item.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        onItem?.(item);
+      }
+    }
+    if (!page.nextCursor || page.nextCursor === nextCursor) return nextCursor;
+    nextCursor = page.nextCursor;
+  }
+}
+
+export function createPiDriver({ workspace, receipts, options }: { workspace: string; receipts: string; options: PiProviderOptions }): AgentDriver {
+  const provider = createPiProvider(options);
+  const contexts = new Set<string>();
+  return {
+    async health() {
+      return { ...await provider.health(), name: "Pi", supportsRunModel: true, complete: false,
+        hostname: hostname(), platform: platform(), workspaceRoot: workspace };
+    },
+    listModels: cursor => piModelCatalog(options, cursor),
+    async recoverStop(id) {
+      const evidence = await localProcessLauncher(receipts, id).reconcile();
+      if (!evidence) return null;
+      return { outcome: "failed", sessionId: null, error: evidence === "never_started"
+        ? "Daemon restarted before Pi launched" : "Daemon restarted. Pi descendants are confirmed stopped; the previous turn outcome is unknown." };
+    },
+    async startSession(run, emit, beforeLaunch) {
+      if (contexts.has(run.contextKey)) {
+        const done = Promise.resolve<RemoteOutcome>({ outcome: "unavailable", sessionId: null, error: "Remote context is already running" });
+        const unavailable = async () => { throw new ProviderError("conflict", "Remote context is already running"); };
+        return { done, inject: unavailable, abort: unavailable, toolResult: unavailable };
+      }
+      contexts.add(run.contextKey);
+      try {
+        const { cwd, sessionDir } = await localContext(workspace, run.contextKey);
+        const launcher = localProcessLauncher(receipts, run.operationId);
+        const backend = createPiProvider({ ...options, launch: input => {
+          if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
+          beforeLaunch();
+          return launcher.launch(input.file, input.args, { cwd: input.cwd, env: input.env, timeoutMs: input.timeoutMs, helperPath: input.helperPath });
+        } });
+        const seen = new Set<string>();
+        let cursor = await scanCompleteTranscript(sessionDir, seen);
+        let partial = "";
+        let mirroring: Promise<void> = Promise.resolve();
+        function mirror(includeLive = false) {
+          mirroring = mirroring.then(async () => {
+            cursor = await scanCompleteTranscript(sessionDir, seen, cursor, item => emit({ kind: "transcript_item", item }));
+            let text = "";
+            if (includeLive) {
+              const tail = await readPiTranscript({ sessionDir, limit: 1, runId: run.operationId });
+              const last = tail.at(-1);
+              if (last?.kind === "text" && last.partial) text = last.text;
+            }
+            if (text !== partial) { emit({ kind: "live_partial", text }); partial = text; }
+          });
+          return mirroring;
+        }
+        const pending = new Map<string, PromiseWithResolvers<unknown>>();
+        const delivered = new Map<string, string>();
+        const names = new Set(run.tools.map(tool => tool.name));
+        const handle = backend.start({ runId: run.operationId, token: randomUUID(), lane: "foreground", cwd, sessionDir,
+          sessionId: run.sessionId, prompt: run.prompt, systemPrompt: `${run.systemPrompt}\nRemote host: ${hostname()} (${platform()}). Remote working directory: ${cwd}`,
+          deadline: run.deadline ? new Date(run.deadline) : null, resources: "configured", model: run.model,
+          providerOptions: run.providerOptions, tools: run.tools.map(tool => ({ ...tool, reference: randomUUID() })),
+          events: {
+            async progress() {}, async usage() {}, async resources() {},
+            async question() { return { decision: "cancel" }; },
+            async raw(event) {
+              if (event.type === "message_update" || event.type === "message_end" || event.type === "tool_execution_end" || event.type === "agent_end") await mirror(true);
+            },
+          },
+          async callTool({ name, args, key, timeoutSeconds }) {
+            if (!names.has(name)) throw new ProviderError("invalid", "Tool is outside the admitted catalog");
+            const callId = randomUUID();
+            const reply = Promise.withResolvers<unknown>();
+            pending.set(callId, reply);
+            try {
+              emit({ kind: "tool_call", callId, name, args, key, timeoutSeconds });
+              return await reply.promise;
+            } finally { pending.delete(callId); }
+          },
+        });
+        const done = handle.done.then(async ({ stopEvidence, ...outcome }) => {
+          if (stopEvidence) throw new Error("Remote Pi did not close its process");
+          await mirror();
+          return outcome;
+        }).finally(() => {
+          contexts.delete(run.contextKey);
+          for (const reply of pending.values()) reply.reject(new Error("Pi operation ended"));
+        });
+        return { done, inject: message => handle.inject(message), abort: () => handle.abort(),
+          async toolResult(callId: string, result: ToolResult) {
+            const digest = digestOf(result), replay = delivered.get(callId);
+            if (replay === digest) return;
+            const reply = pending.get(callId);
+            if (replay || !reply) throw new ProviderError("conflict", "Tool result does not match a pending call");
+            delivered.set(callId, digest);
+            if ("error" in result) reply.reject(new Error(result.error));
+            else reply.resolve(result.output);
+          },
+        };
+      } catch (error) {
+        contexts.delete(run.contextKey);
+        throw error;
+      }
+    },
+  };
+}

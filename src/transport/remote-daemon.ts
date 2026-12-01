@@ -1,0 +1,151 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
+import { createOperations, digestOf, ProviderError } from "../shell/operations";
+import { redact, redactTranscript } from "../shell/redaction";
+import { injectInput, operationId, remoteHealth, remoteStart, sequence, toolResultInput } from "./remote-protocol";
+
+const hash = (text: string) => createHash("sha256").update(text).digest();
+const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400 } as const;
+const maxBody = 8 * 1024 * 1024;
+
+export function createRemoteDaemon({ driver, token, journal }: { driver: AgentDriver; token: string; journal: string }) {
+  if (!token || /\s/.test(token)) throw new Error("A nonempty Bearer token without whitespace is required");
+  const authorization = hash(`Bearer ${token}`);
+  const operations = createOperations(journal);
+  const sessions = new Map<string, Promise<AgentSession>>();
+  const waiters = new Map<string, Set<() => void>>();
+  let closed = false;
+  const secrets = [token];
+  const report = (event: string, error: unknown) => console.error(JSON.stringify({ component: "remote-agent-daemon", event, error: redact(String(error), secrets) }));
+  function notify(id: string) {
+    const set = waiters.get(id);
+    if (!set) return;
+    waiters.delete(id);
+    for (const wake of set) wake();
+  }
+  function waitForEvent(id: string, ms: number, signal?: AbortSignal) {
+    if (ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let set = waiters.get(id);
+      if (!set) { set = new Set(); waiters.set(id, set); }
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        const current = waiters.get(id);
+        current?.delete(done);
+        if (current && !current.size) waiters.delete(id);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      set.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+  function record(id: string, event: RemoteEvent) {
+    if (event.kind === "tool_call") {
+      // Arguments are needed verbatim for delegation. Refuse to persist this call if it contains the daemon credential.
+      if (JSON.stringify(event).includes(JSON.stringify(token).slice(1, -1))) throw new ProviderError("invalid", "Tool request contains a transport credential");
+    } else if (event.kind === "transcript_item" || event.kind === "live_partial") {
+      event = redactTranscript(event, secrets);
+    } else if (event.outcome.error) {
+      event = { ...event, outcome: { ...event.outcome, error: redact(event.outcome.error, secrets) } };
+    }
+    operations.record(id, event);
+    notify(id);
+  }
+  async function start(request: Request) {
+    const { run, digest } = remoteStart.parse(await body(request));
+    if (digest !== digestOf(run)) throw new ProviderError("invalid", "Invalid operation digest");
+    const id = run.operationId;
+    if (operations.claim(id, digest)) {
+      const pending = Promise.resolve().then(() => driver.startSession(run, event => record(id, event), () => operations.markLaunched(id)));
+      sessions.set(id, pending);
+      void pending.then(session => session.done).then(outcome => {
+        if (!closed && !operations.status(id).outcome) record(id, { kind: "settled", outcome });
+      }).catch(error => {
+        if (closed) return;
+        if (!operations.cancelPending(id, true)) report("operation_unconfirmed", error);
+      }).finally(() => sessions.delete(id));
+    }
+    return Response.json({ operationId: id });
+  }
+  async function observe(id: string) {
+    const status = operations.status(id);
+    if (status.outcome || sessions.has(id)) return status;
+    if (operations.cancelPending(id, true)) return operations.status(id);
+    if (!driver.recoverStop) return status;
+    const outcome = await driver.recoverStop(id);
+    const current = operations.status(id);
+    if (!outcome || current.outcome || sessions.has(id)) return current;
+    record(id, { kind: "settled", outcome });
+    return operations.status(id);
+  }
+  async function control(request: Request, id: string, action: string) {
+    if (action === "abort" && operations.cancelPending(id)) { notify(id); return Response.json({ requested: true }); }
+    const status = await observe(id);
+    if (action === "release") { operations.release(id); notify(id); return Response.json({ released: true }); }
+    if (action === "abort" && status.outcome) return Response.json({ requested: true });
+    const session = await sessions.get(id);
+    if (!session || status.outcome) throw new ProviderError("unknown", "Operation requires reconciliation");
+    if (action === "inject") {
+      await session.inject(injectInput.parse(await body(request)).message);
+      return Response.json({ accepted: true });
+    }
+    if (action === "tool-result") {
+      const { callId, result } = toolResultInput.parse(await body(request));
+      await session.toolResult(callId, result);
+      return Response.json({ accepted: true });
+    }
+    await session.abort();
+    return Response.json({ requested: true });
+  }
+  async function fetch(request: Request) {
+    if (!timingSafeEqual(hash(request.headers.get("authorization") ?? ""), authorization)) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+    try {
+      const url = new URL(request.url);
+      const route = `${request.method} ${url.pathname}`;
+      if (route === "GET /v1/health") return Response.json(remoteHealth.parse(redactTranscript(await driver.health(), secrets)));
+      if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
+      if (route === "POST /v1/operations/start") return await start(request);
+      const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|inject|tool-result|release)$/.exec(url.pathname);
+      if (!match) throw new ProviderError("not_found", "Endpoint not found");
+      const id = operationId.parse(match[1]), action = match[2];
+      if (request.method === "GET" && action === "status") return Response.json(await observe(id));
+      if (request.method === "GET" && action === "events") {
+        const after = sequence.parse(Number(url.searchParams.get("afterSeq") ?? "0"));
+        const waitMs = z.number().int().min(0).max(25_000).parse(Number(url.searchParams.get("waitMs") ?? "0"));
+        let frames = operations.events(id, after);
+        if (!frames.length && waitMs > 0 && !(await observe(id)).outcome) {
+          await waitForEvent(id, waitMs, request.signal);
+          frames = operations.events(id, after);
+        }
+        const payload = frames.map(frame => `id: ${frame.seq}\ndata: ${JSON.stringify(frame)}\n\n`);
+        return new Response(payload.join(""), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+      }
+      if (request.method === "POST" && ["abort", "inject", "tool-result", "release"].includes(action)) return await control(request, id, action);
+      throw new ProviderError("not_found", "Endpoint not found");
+    } catch (error) {
+      if (error instanceof z.ZodError || error instanceof SyntaxError) return Response.json({ error: "invalid" }, { status: 400 });
+      if (error instanceof ProviderError) return Response.json({ error: error.code }, { status: statusCode[error.code] });
+      report("request_failed", error);
+      return Response.json({ error: "unknown" }, { status: 503 });
+    }
+  }
+  return {
+    fetch, maxBody,
+    close() {
+      closed = true;
+      for (const id of [...waiters.keys()]) notify(id);
+      operations.close();
+    },
+  };
+}
+
+async function body(request: Request): Promise<unknown> {
+  const input = await request.text();
+  if (Buffer.byteLength(input) > maxBody) throw new ProviderError("invalid", "Request body too large");
+  return JSON.parse(input);
+}
