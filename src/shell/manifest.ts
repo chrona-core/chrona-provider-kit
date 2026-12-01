@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 
-export type ProviderTool = { input: z.ZodObject; output: z.ZodType; readOnly?: true; visibility?: "kernel" | "owner" };
+export type ProviderTool = { input: z.ZodObject; output: z.ZodType; readOnly?: true; visibility?: "kernel" | "owner"; description?: string };
 type Manifest = z.input<typeof moduleManifestSchema>;
 type Shape = Record<string, unknown>;
 
-function parameter(raw: unknown): Shape {
+export function parameter(raw: unknown): Shape {
   const schema = raw as Shape;
   if (Array.isArray(schema.anyOf)) return { anyOf: schema.anyOf.map(parameter) };
   if (Array.isArray(schema.oneOf)) return { anyOf: schema.oneOf.map(parameter) };
@@ -38,7 +38,7 @@ export function providerManifest(base: Omit<Manifest, "tools"> & { tools?: Manif
     ...base,
     tools: [...(base.tools ?? []), ...Object.entries(endpoints).map(([name, schema]) => {
       const { additionalProperties: _additional, ...parameters } = parameter(z.toJSONSchema(schema.input, { io: "input" }));
-      return { name, description: name, visibility: [schema.visibility ?? "kernel"], parameters,
+      return { name, description: schema.description ?? name, visibility: [schema.visibility ?? "kernel"], parameters,
         output: outputSchema(z.toJSONSchema(schema.output)), ...(schema.readOnly ? { readOnly: true } : {}) };
     })],
   });

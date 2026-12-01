@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ProviderAdapter } from "@chrona/contracts/steward";
 import type { remoteRun, remoteEvent, remoteOutcome, remoteHealth, toolResultInput } from "./transport/remote-protocol";
 
 export type RemoteRun = z.infer<typeof remoteRun>;
@@ -16,9 +17,16 @@ export interface AgentSession {
   toolResult(callId: string, result: ToolResult): Promise<void>;
 }
 
-export interface AgentDriver {
+export interface ProviderDriver {
   health(): Promise<RemoteHealth>;
   listModels(cursor?: string): Promise<Json>;
   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
   startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: () => void): Promise<AgentSession>;
+}
+
+export type AgentDriver = ProviderDriver;
+
+export interface LocalProviderDriver<Options> {
+  createProvider(options: Options): ProviderAdapter;
+  close(): Promise<void>;
 }

@@ -1,0 +1,52 @@
+import { expect, test } from "bun:test";
+import { createLoopbackChannel } from "chrona/transport";
+import bridge from "../resources/chrona-tools";
+
+test("Pi registers the injected tools and forwards keyed requests over the Run channel", async () => {
+  const requests: unknown[] = [];
+  const parameters = { type: "object", properties: { text: { type: "string" } }, required: ["text"] };
+  const namespace = { name: "module_demo", description: "Demo tools" };
+  const definition = { name: "m_demo_echo", description: "Echo text", parameters, namespace };
+  const receipt = { name: "m_modules_receipt", description: "Read receipt", direct: true, parameters: { anyOf: [{ ...parameters, additionalProperties: false }] } };
+  const definitions = [definition, receipt, ...Array.from({ length: 102 }, (_, i) => ({ ...definition, name: `m_demo_tool_${i}` })),
+    { ...definition, name: "m_author_submit", minimumWaitSeconds: 86_430 }];
+  const channel = await createLoopbackChannel({ onMessage(raw) {
+    const { id, request } = raw as { id: string; request: { args: { text: string } } };
+    requests.push(request);
+    if (request.args.text === "fail") channel.send({ id, error: "forbidden: tool is outside the Run binding" });
+    else channel.send({ id, output: { text: request.args.text } });
+  } });
+  const env = [process.env.CHRONA_TOOL_CHANNEL, process.env.CHRONA_TOOL_CHANNEL_TOKEN];
+  process.env.CHRONA_TOOL_CHANNEL = channel.endpoint;
+  process.env.CHRONA_TOOL_CHANNEL_TOKEN = channel.token;
+  try {
+    const tools: Parameters<Parameters<typeof bridge>[0]["registerTool"]>[0][] = [];
+    let onStart: (() => void) | undefined;
+    let active = ["read"];
+    await Promise.all([bridge({ registerTool: tool => tools.push(tool), on: (_event, handler) => { onStart = handler; },
+      getActiveTools: () => active, setActiveTools: names => { active = names; } }),
+    channel.ready.then(() => channel.send({ deferred: true, tools: definitions }))]);
+    onStart!();
+    expect(active).toEqual(["read", receipt.name]);
+    expect(tools.map(tool => tool.name)).toEqual(definitions.map(tool => tool.name));
+    expect(tools.filter(tool => tool.exposure === "direct").map(tool => tool.name)).toEqual([receipt.name]);
+    expect(tools.at(-1)).toMatchObject({ name: "m_author_submit", exposure: "deferred" });
+    expect(tools[0]!.namespace).toEqual(namespace);
+    expect(tools[1]!.parameters).toEqual(receipt.parameters);
+    const [tool] = tools;
+    expect(tool.parameters).toMatchObject({ ...parameters, properties: { ...parameters.properties, timeoutSeconds: { type: "integer" } } });
+    expect(await tool.execute("same-key", { text: "hello", timeoutSeconds: 12 })).toEqual({ content: [{ type: "text", text: '{"text":"hello"}' }], details: undefined });
+    expect(requests).toEqual([{ name: definition.name, args: { text: "hello" }, key: "same-key", timeoutSeconds: 12 }]);
+    await expect(tool.execute("forbidden-key", { text: "fail" })).rejects.toThrow("outside the Run binding");
+    await expect(tool.execute("cancelled-key", { text: "hello" }, AbortSignal.abort())).rejects.toThrow();
+    expect(requests).toHaveLength(2);
+    await tools.at(-1)!.execute("confirmed", { text: "hello", timeoutSeconds: 12 });
+    expect(requests.at(-1)).toEqual({ name: "m_author_submit", args: { text: "hello" }, key: "confirmed", timeoutSeconds: 12 });
+  } finally {
+    for (const [i, key] of ["CHRONA_TOOL_CHANNEL", "CHRONA_TOOL_CHANNEL_TOKEN"].entries()) {
+      if (env[i] === undefined) delete process.env[key];
+      else process.env[key] = env[i];
+    }
+    await channel.close();
+  }
+});

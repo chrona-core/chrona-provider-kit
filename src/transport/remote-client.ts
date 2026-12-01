@@ -1,7 +1,7 @@
 import { providerModelsV1 } from "@chrona/contracts/steward";
 import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
-import { eventFrame, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
+import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
   async function request(path: string, payload?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) {
@@ -17,6 +17,7 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     if (response.status === 400) throw new ProviderError("invalid", "Remote daemon rejected the request");
     if (response.status === 413) throw new ProviderError("invalid", "Request exceeds the remote daemon body limit");
     if (response.status === 401) throw new ProviderError("invalid", "Remote daemon rejected its credential");
+    if (response.status === 403) throw new ProviderError("forbidden", "Remote directory access denied");
     if (response.status === 429) throw new ProviderError("capacity", "Remote daemon is at capacity");
     if (response.status === 404) throw new ProviderError("not_found", "Remote operation was not found");
     if (response.status === 409) throw new ProviderError("conflict", "Remote operation conflicts with an existing request");
@@ -24,6 +25,14 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
   }
   return {
     async health() { return remoteHealth.parse(await (await request("health")).json()); },
+    async environment() { return remoteEnvironment.parse(await (await request("environment")).json()); },
+    async directories(args: z.input<typeof directoryArgs> = {}) {
+      const { path, includeHidden } = directoryArgs.parse(args);
+      const query = new URLSearchParams();
+      if (path !== undefined) query.set("path", path);
+      if (includeHidden !== undefined) query.set("includeHidden", String(includeHidden));
+      return directoryListing.parse(await (await request(`directories?${query}`)).json());
+    },
     async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
     async start(run: z.infer<typeof remoteRun>) {
       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());

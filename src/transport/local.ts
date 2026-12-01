@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { processCapability, ProcessSupervisionUnavailableError, requireDescendantStop, readStopReceipt, spawnSupervised } from "@chrona/process";
 import { digestOf } from "../shell/operations";
@@ -6,7 +6,15 @@ import { operationId, sha256 } from "./remote-protocol";
 
 export async function localContext(workspace: string, key: string) {
   const cwd = join(workspace, "contexts", sha256.parse(key));
-  const sessionDir = join(cwd, ".chrona-sessions");
+  const sessionDir = join(cwd, "sessions");
+  await mkdir(cwd, { mode: 0o700, recursive: true });
+  if (await realpath(cwd) !== cwd) throw new Error("Remote context directory must be canonical");
+  const legacy = join(cwd, ".chrona-sessions");
+  if (await realpath(legacy).catch(() => null) === legacy) {
+    await rename(legacy, sessionDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "EEXIST" && error.code !== "ENOTEMPTY") throw error;
+    });
+  }
   await mkdir(sessionDir, { mode: 0o700, recursive: true });
   if (await realpath(sessionDir) !== sessionDir) throw new Error("Remote context directory must be canonical");
   return { cwd, sessionDir };

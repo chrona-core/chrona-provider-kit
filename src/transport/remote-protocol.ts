@@ -9,10 +9,27 @@ const callId = z.string().min(1).max(200);
 // callback handles and tool-delegation references stay on the bridge.
 export const remoteRun = runtimeStartSchema.pick({ prompt: true, systemPrompt: true, deadline: true,
   sessionId: true, model: true, providerOptions: true }).extend({
-  operationId, contextKey: sha256, tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
+  operationId, contextKey: sha256, cwd: z.string().min(1).max(8192).optional(), tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
 }).strict();
 export const remoteStart = z.object({ digest: sha256, run: remoteRun }).strict();
-export const remoteHealth = runtimeHealthSchema.extend({ hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1) }).strict();
+const directoryPolicy = z.strictObject({ mode: z.enum(["unrestricted", "restricted"]), allowedRoots: z.array(z.string()) });
+export const remoteHealth = runtimeHealthSchema.extend({
+  hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1),
+  drivers: z.array(z.strictObject({ driver: z.string(), label: z.string(), available: z.boolean(),
+    capabilities: z.strictObject({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional() }),
+    workspaceRoot: z.string(), directoryPolicy })).optional(),
+}).strict();
+export const remoteEnvironment = z.strictObject({
+  hostname: z.string(), platform: z.string(), homeDir: z.string(), defaultCwd: z.string(),
+  directoryPolicy,
+});
+export const directoryArgs = z.strictObject({ path: z.string().min(1).max(8192).optional(), includeHidden: z.boolean().optional() });
+export const directoryListing = z.strictObject({
+  currentPath: z.string(), parentPath: z.string().nullable(),
+  roots: z.array(z.strictObject({ label: z.string(), path: z.string() })),
+  entries: z.array(z.strictObject({ name: z.string(), path: z.string(), isGitRepo: z.boolean() })).max(200),
+  truncated: z.boolean(),
+});
 export const remoteOutcome = runtimeOutcomeSchema.omit({ stopEvidence: true }).strict();
 export const transcriptItem = runtimeTranscriptSchema.element;
 export const remoteEvent = z.discriminatedUnion("kind", [

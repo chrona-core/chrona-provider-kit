@@ -4,7 +4,7 @@ import type { RemoteEvent } from "../driver";
 import { eventFrame, remoteStatus } from "../transport/remote-protocol";
 
 export class ProviderError extends Error {
-  constructor(readonly code: "conflict" | "not_found" | "unknown" | "capacity" | "invalid", message: string) { super(message); }
+  constructor(readonly code: "conflict" | "not_found" | "unknown" | "capacity" | "invalid" | "forbidden", message: string) { super(message); }
 }
 
 export function digestOf(value: unknown) {
@@ -35,12 +35,13 @@ export function createOperations(path: string, capacity = 64) {
     if (!row) throw new ProviderError("not_found", "Operation not found");
     return row;
   };
-  const claim = db.transaction((id: string, digest: string) => {
+  function claimed(id: string, digest: string) {
     const existing = rowFor.get(id);
-    if (existing) {
-      if (existing.digest !== digest) throw new ProviderError("conflict", "Operation digest changed");
-      return false;
-    }
+    if (existing && existing.digest !== digest) throw new ProviderError("conflict", "Operation digest changed");
+    return !!existing;
+  }
+  const claim = db.transaction((id: string, digest: string) => {
+    if (claimed(id, digest)) return false;
     if (unsettled.get()!.count >= capacity) throw new ProviderError("capacity", "Operation capacity reached");
     insert.run(id, digest);
     return true;
@@ -61,7 +62,7 @@ export function createOperations(path: string, capacity = 64) {
     return true;
   });
   return {
-    claim: claim.immediate, record: record.immediate, cancelPending: cancelPending.immediate,
+    claimed, claim: claim.immediate, record: record.immediate, cancelPending: cancelPending.immediate,
     markLaunched(id: string) {
       if (!mark.run(id).changes) throw new ProviderError("conflict", "Operation has been cancelled");
     },

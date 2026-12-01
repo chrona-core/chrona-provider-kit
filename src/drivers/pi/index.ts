@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { hostname, platform } from "node:os";
-import { createPiProvider, readPiTranscript, type PiProviderOptions } from "../../../../chrona-module-pi/adapter/src/pi-provider";
-import { piTranscriptPage } from "../../../../chrona-module-pi/adapter/src/pi-transcript";
-import { piModelCatalog } from "../../../../chrona-module-pi/adapter/src/pi-model-catalog";
-import { launchPiProcess } from "../../../../chrona-module-pi/adapter/src/pi-process";
-import type { AgentDriver, RemoteOutcome, ToolResult } from "../../driver";
+import { createPiSessions } from "./adapter/index";
+import { createPiProvider, readPiTranscript, type PiProviderOptions } from "./adapter/pi-provider";
+import { piTranscriptPage } from "./adapter/pi-transcript";
+import { piModelCatalog } from "./adapter/pi-model-catalog";
+import { launchPiProcess } from "./adapter/pi-process";
+import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
 import { digestOf, ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
 
@@ -32,7 +33,14 @@ async function scanCompleteTranscript(sessionDir: string, seen: Set<string>, cur
   }
 }
 
-export function createPiDriver({ workspace, receipts, options }: { workspace: string; receipts: string; options: PiProviderOptions }): AgentDriver {
+type RemotePi = { workspace: string; receipts: string; options: PiProviderOptions };
+export function createPiDriver(): LocalProviderDriver<PiProviderOptions>;
+export function createPiDriver(remote: RemotePi): AgentDriver;
+export function createPiDriver(remote?: RemotePi) {
+  return remote ? createRemotePiDriver(remote) : createPiSessions();
+}
+
+function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
   const provider = createPiProvider(options);
   const contexts = new Set<string>();
   return {
@@ -55,7 +63,9 @@ export function createPiDriver({ workspace, receipts, options }: { workspace: st
       }
       contexts.add(run.contextKey);
       try {
-        const { cwd, sessionDir } = await localContext(workspace, run.contextKey);
+        const context = await localContext(workspace, run.contextKey);
+        const { sessionDir } = context;
+        const cwd = run.cwd ?? context.cwd;
         const launcher = localProcessLauncher(receipts, run.operationId);
         const backend = createPiProvider({ ...options, launch: input => {
           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);

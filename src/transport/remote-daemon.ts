@@ -1,15 +1,17 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { hostname, platform } from "node:os";
+import type { DirectoryBrowser } from "./directories";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
-import { injectInput, operationId, remoteHealth, remoteStart, sequence, toolResultInput } from "./remote-protocol";
+import { directoryArgs, injectInput, operationId, remoteHealth, remoteStart, sequence, toolResultInput } from "./remote-protocol";
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
-const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400 } as const;
+const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400, forbidden: 403 } as const;
 const maxBody = 8 * 1024 * 1024;
 
-export function createRemoteDaemon({ driver, token, journal }: { driver: AgentDriver; token: string; journal: string }) {
+export function createRemoteDaemon({ driver, token, journal, directories }: { driver: AgentDriver; token: string; journal: string; directories?: DirectoryBrowser }) {
   if (!token || /\s/.test(token)) throw new Error("A nonempty Bearer token without whitespace is required");
   const authorization = hash(`Bearer ${token}`);
   const operations = createOperations(journal);
@@ -58,8 +60,11 @@ export function createRemoteDaemon({ driver, token, journal }: { driver: AgentDr
     const { run, digest } = remoteStart.parse(await body(request));
     if (digest !== digestOf(run)) throw new ProviderError("invalid", "Invalid operation digest");
     const id = run.operationId;
+    if (operations.claimed(id, digest)) return Response.json({ operationId: id });
+    if (run.cwd && !directories) throw new ProviderError("forbidden", "Custom working directories are unavailable");
+    const approved = run.cwd && directories ? { ...run, cwd: await directories.resolve(run.cwd) } : run;
     if (operations.claim(id, digest)) {
-      const pending = Promise.resolve().then(() => driver.startSession(run, event => record(id, event), () => operations.markLaunched(id)));
+      const pending = Promise.resolve().then(() => driver.startSession(approved, event => record(id, event), () => operations.markLaunched(id)));
       sessions.set(id, pending);
       void pending.then(session => session.done).then(outcome => {
         if (!closed && !operations.status(id).outcome) record(id, { kind: "settled", outcome });
@@ -107,7 +112,19 @@ export function createRemoteDaemon({ driver, token, journal }: { driver: AgentDr
     try {
       const url = new URL(request.url);
       const route = `${request.method} ${url.pathname}`;
-      if (route === "GET /v1/health") return Response.json(remoteHealth.parse(redactTranscript(await driver.health(), secrets)));
+      if (route === "GET /v1/health") {
+        const health = await driver.health();
+        const drivers = directories ? [{ driver: "pi", label: "Pi", available: health.available,
+          capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true, liveTranscript: true },
+          workspaceRoot: health.workspaceRoot, directoryPolicy: directories.policy }] : undefined;
+        return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }) }, secrets)));
+      }
+      if (route === "GET /v1/environment" && directories) return Response.json(redactTranscript({ hostname: hostname(), platform: platform(), homeDir: directories.homeDir, defaultCwd: directories.defaultCwd, directoryPolicy: directories.policy }, secrets));
+      if (route === "GET /v1/directories" && directories) {
+        const hidden = z.enum(["true", "false"]).optional().parse(url.searchParams.get("includeHidden") ?? undefined);
+        const { path } = directoryArgs.parse({ path: url.searchParams.get("path") ?? undefined });
+        return Response.json(redactTranscript(await directories.list(path, hidden === "true"), secrets));
+      }
       if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
       if (route === "POST /v1/operations/start") return await start(request);
       const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|inject|tool-result|release)$/.exec(url.pathname);
