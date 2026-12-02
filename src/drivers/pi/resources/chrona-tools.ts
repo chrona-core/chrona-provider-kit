@@ -2,16 +2,20 @@ import { randomUUID } from "node:crypto";
 import { connectLoopbackChannel } from "chrona/transport";
 import type { RuntimeStart, runtimeToolCallSchema } from "@chrona/contracts/steward";
 import type { z } from "zod";
+import { namespaceAliases } from "../../../shell/tool-namespace";
 
 type Request = z.infer<typeof runtimeToolCallSchema>;
 type Definitions = Omit<NonNullable<RuntimeStart["tools"]>[number], "reference">[];
-type ToolResult = { content: { type: "text"; text: string }[]; details: undefined };
+type ToolResult = { content: { type: "text"; text: string }[]; details: undefined; structuredContent?: unknown };
 type BridgeApi = {
   on(event: "session_start", handler: () => void): void;
   getActiveTools(): string[];
   setActiveTools(names: string[]): void;
-  registerTool(tool: Definitions[number] & {
+  registerTool(tool: Omit<Definitions[number], "namespace"> & {
     label: string;
+    promptSnippet?: string;
+    outputSchema?: Record<string, never>;
+    namespace?: NonNullable<Definitions[number]["namespace"]> & { aliases?: string[] };
     exposure?: "direct" | "deferred";
     execute(id: string, params: unknown, signal?: AbortSignal): Promise<ToolResult>;
   }): void;
@@ -58,7 +62,10 @@ export default async function (pi: BridgeApi) {
     const properties = tool.parameters.properties as Record<string, unknown> | undefined;
     const addTimeout = tool.parameters.type === "object" && !tool.parameters.anyOf && !tool.parameters.oneOf &&
       !tool.parameters.allOf && !Object.hasOwn(properties ?? {}, "timeoutSeconds");
-    pi.registerTool({ ...tool, label: tool.name, ...(deferred ? { exposure: direct ? "direct" : "deferred", namespace } : {}),
+    const promptSnippet = tool.description.trim().split(/\r?\n/)[0].slice(0, 160);
+    pi.registerTool({ ...tool, label: tool.name, ...(promptSnippet ? { promptSnippet } : {}),
+      ...(deferred ? { exposure: direct ? "direct" : "deferred", outputSchema: {},
+        namespace: namespace && { ...namespace, aliases: namespaceAliases(namespace.name).aliases } } : {}),
       parameters: addTimeout ? { ...tool.parameters, properties: { ...properties,
         timeoutSeconds: { type: "integer", minimum: 1, maximum: 600, description: "Maximum wait in seconds (default 60)" } } } : tool.parameters,
       async execute(key, params, signal) {
@@ -79,7 +86,8 @@ export default async function (pi: BridgeApi) {
         try {
           connection.send({ id, binding: run, request: { name: tool.name, args, key, ...(requestedWait !== undefined ? { timeoutSeconds: requestedWait } : {}) } });
           const text = JSON.stringify((await request.promise) ?? null).replaceAll(token, "[redacted]");
-          return { content: [{ type: "text", text: text.length > 30_000 ? `${text.slice(0, 30_000)}\n[Chrona tool result truncated from ${text.length} characters. Narrow the request or read the remaining content by reference.]` : text }], details: undefined };
+          return { content: [{ type: "text", text: text.length > 30_000 ? `${text.slice(0, 30_000)}\n[Chrona tool result truncated from ${text.length} characters. Narrow the request or read the remaining content by reference.]` : text }],
+            details: undefined, ...(deferred ? { structuredContent: JSON.parse(text) } : {}) };
         } finally {
           pending.delete(id);
           stop.removeEventListener("abort", abort);

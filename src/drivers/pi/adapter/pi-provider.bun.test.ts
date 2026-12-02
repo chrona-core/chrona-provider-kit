@@ -212,12 +212,12 @@ describe("Pi RPC provider", () => {
       expect(await f.provider.health()).toEqual({ available: true, sandboxed: false, error: null });
     } finally { if (before === undefined) delete process.env.CHRONA_DATABASE_SECRET; else process.env.CHRONA_DATABASE_SECRET = before; }
   });
-  test("deferred module tools load Pi's tool search and stay behind the m_* pattern", async () => {
+  test("legacy Pi keeps native tool arguments when a Run requests tool search", async () => {
     const f = await fixture();
     const handle = f.provider.start({ ...f.input, extraTools: ["m_ledger_add_expense"], searchTools: true });
     await handle.done;
     const args: string[] = JSON.parse(await readFile(join(f.cwd, "launch.json"), "utf8")).args;
-    expect(args[args.indexOf("builtin:tool-search") - 1]).toBe("-e");
+    expect(args.some(arg => arg.startsWith("builtin:"))).toBe(false);
     expect(args).not.toContain("--tools");
   });
   test("injection queues steering during streaming and waits across agent_end", async () => {

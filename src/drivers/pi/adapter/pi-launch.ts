@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { THINKING_LEVELS, ProviderRunInput } from "@chrona/contracts/steward";
+import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
 import { modernPi, readPiResources, resourceVersionError, type PiResources } from "./pi-resources";
 import { launchPiProcess, type PiProcess, type PiProcessInput } from "./pi-process";
 
@@ -168,7 +169,9 @@ function additionalExtensions(config: PiLaunchConfig, input: ProviderRunInput, b
   if (config.web) extensions.add(config.web);
   if (browser && config.browserExtension) extensions.add(config.browserExtension);
   for (const extension of config.resources.extensions) extensions.add(extension);
-  if (input.searchTools || (modernPi(config.version) && input.tools?.some(tool => !tool.direct))) extensions.add("builtin:tool-search");
+  const hasDeferredTools = modernPi(config.version) && input.tools?.some(tool => !tool.direct);
+  if (modernPi(config.version) && (input.searchTools || hasDeferredTools)) extensions.add("builtin:tool-search");
+  if (hasDeferredTools) extensions.add("builtin:codemode");
   return extensions;
 }
 /** `browser`: the executable this run's browser tool uses (v2-12), or null for no browser tool. */
@@ -178,10 +181,9 @@ export function piArguments(config: PiLaunchConfig, input: ProviderRunInput, pro
   for (const extension of additionalExtensions(config, input, browser)) args.push("-e", extension);
   for (const skill of config.resources.skills) args.push("--skill", skill);
   if (modernPi(config.version) && input.tools?.some(tool => !tool.direct)) {
-    args.push("--tools", "+tool_search");
-    const groups = new Map(input.tools.flatMap(({ namespace, direct }) => namespace && !direct ? [[namespace.name, namespace.description] as const] : []));
-    const lines = [...groups].map(([name, description]) => `- ${name}: ${description.replace(/\s+/g, " ").trim().slice(0, 240)}`);
-    prompt += `\n\nChrona tools are loaded on demand. Use tool_search with the module group and the operation you need.\n${lines.join("\n")}`;
+    args.push("--tools", "+tool_search,+codemode");
+    const catalog = formatDeferredToolPrompt(input.tools, "codemode");
+    if (catalog) prompt += `\n\n${catalog}`;
   }
   args.push("--append-system-prompt", prompt);
   const model = input.model ?? config.options.model;

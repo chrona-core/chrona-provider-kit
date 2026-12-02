@@ -6,7 +6,7 @@ test("Pi registers the injected tools and forwards keyed requests over the Run c
   const requests: unknown[] = [];
   const parameters = { type: "object", properties: { text: { type: "string" } }, required: ["text"] };
   const namespace = { name: "module_demo", description: "Demo tools" };
-  const definition = { name: "m_demo_echo", description: "Echo text", parameters, namespace };
+  const definition = { name: "m_demo_echo", description: " Echo text\r\nMore details. ", parameters, namespace };
   const receipt = { name: "m_modules_receipt", description: "Read receipt", direct: true, parameters: { anyOf: [{ ...parameters, additionalProperties: false }] } };
   const definitions = [definition, receipt, ...Array.from({ length: 102 }, (_, i) => ({ ...definition, name: `m_demo_tool_${i}` })),
     { ...definition, name: "m_author_submit", minimumWaitSeconds: 86_430 }];
@@ -31,17 +31,22 @@ test("Pi registers the injected tools and forwards keyed requests over the Run c
     expect(tools.map(tool => tool.name)).toEqual(definitions.map(tool => tool.name));
     expect(tools.filter(tool => tool.exposure === "direct").map(tool => tool.name)).toEqual([receipt.name]);
     expect(tools.at(-1)).toMatchObject({ name: "m_author_submit", exposure: "deferred" });
-    expect(tools[0]!.namespace).toEqual(namespace);
+    expect(tools[0]).toMatchObject({ namespace: { ...namespace, aliases: ["demo"] }, promptSnippet: "Echo text", outputSchema: {} });
     expect(tools[1]!.parameters).toEqual(receipt.parameters);
     const [tool] = tools;
     expect(tool.parameters).toMatchObject({ ...parameters, properties: { ...parameters.properties, timeoutSeconds: { type: "integer" } } });
-    expect(await tool.execute("same-key", { text: "hello", timeoutSeconds: 12 })).toEqual({ content: [{ type: "text", text: '{"text":"hello"}' }], details: undefined });
+    expect(await tool.execute("same-key", { text: "hello", timeoutSeconds: 12 })).toEqual({ content: [{ type: "text", text: '{"text":"hello"}' }],
+      details: undefined, structuredContent: { text: "hello" } });
     expect(requests).toEqual([{ name: definition.name, args: { text: "hello" }, key: "same-key", timeoutSeconds: 12 }]);
     await expect(tool.execute("forbidden-key", { text: "fail" })).rejects.toThrow("outside the Run binding");
     await expect(tool.execute("cancelled-key", { text: "hello" }, AbortSignal.abort())).rejects.toThrow();
     expect(requests).toHaveLength(2);
     await tools.at(-1)!.execute("confirmed", { text: "hello", timeoutSeconds: 12 });
     expect(requests.at(-1)).toEqual({ name: "m_author_submit", args: { text: "hello" }, key: "confirmed", timeoutSeconds: 12 });
+    const longText = `${"x".repeat(31_000)}${channel.token}tail`;
+    const result = await tool.execute("large-result", { text: longText });
+    expect(result.content[0]?.text).toContain("[Chrona tool result truncated");
+    expect(result.structuredContent).toEqual({ text: `${"x".repeat(31_000)}[redacted]tail` });
   } finally {
     for (const [i, key] of ["CHRONA_TOOL_CHANNEL", "CHRONA_TOOL_CHANNEL_TOKEN"].entries()) {
       if (env[i] === undefined) delete process.env[key];

@@ -6,6 +6,7 @@ export * from "./shell/redaction";
 export * from "./shell/registration";
 export * from "./shell/runtime-bridge";
 export * from "./shell/transcript-store";
+export * from "./shell/tool-discovery";
 export * from "./transport/local";
 export * from "./transport/remote-client";
 export * from "./transport/remote-protocol";
