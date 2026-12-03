@@ -8,6 +8,7 @@ export * from "./shell/runtime-bridge";
 export * from "./shell/transcript-store";
 export * from "./shell/tool-discovery";
 export * from "./transport/local";
+export { MAX_FILE_CHUNK_BYTES, readBoundedFile } from "./transport/files";
 export * from "./transport/remote-client";
 export * from "./transport/remote-protocol";
 export * from "./transport/remote-daemon";

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
+import { fileReadArgs, readBoundedFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
@@ -124,6 +125,14 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
         const hidden = z.enum(["true", "false"]).optional().parse(url.searchParams.get("includeHidden") ?? undefined);
         const { path } = directoryArgs.parse({ path: url.searchParams.get("path") ?? undefined });
         return Response.json(redactTranscript(await directories.list(path, hidden === "true"), secrets));
+      }
+      if (route === "GET /v1/file" && directories) {
+        const args = Object.fromEntries(url.searchParams);
+        const file = await readBoundedFile(directories, fileReadArgs.parse({ ...args,
+          offset: args.offset === undefined ? undefined : Number(args.offset),
+          maxBytes: args.maxBytes === undefined ? undefined : Number(args.maxBytes),
+        }));
+        return Response.json(file.encoding === "utf8" ? redactTranscript(file, secrets) : file, { headers: { "cache-control": "no-store" } });
       }
       if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
       if (route === "POST /v1/operations/start") return await start(request);

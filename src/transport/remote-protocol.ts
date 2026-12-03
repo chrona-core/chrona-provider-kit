@@ -23,6 +23,7 @@ export const remoteEnvironment = z.strictObject({
   hostname: z.string(), platform: z.string(), homeDir: z.string(), defaultCwd: z.string(),
   directoryPolicy,
 });
+export { fileReadArgs, fileReadResult, type FileReadArgs, type FileReadResult } from "./files";
 export const directoryArgs = z.strictObject({ path: z.string().min(1).max(8192).optional(), includeHidden: z.boolean().optional() });
 export const directoryListing = z.strictObject({
   currentPath: z.string(), parentPath: z.string().nullable(),

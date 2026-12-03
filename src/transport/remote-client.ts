@@ -1,6 +1,7 @@
 import { providerModelsV1 } from "@chrona/contracts/steward";
 import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
+import { fileReadArgs, fileReadResult } from "./files";
 import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
@@ -17,10 +18,10 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     if (response.status === 400) throw new ProviderError("invalid", "Remote daemon rejected the request");
     if (response.status === 413) throw new ProviderError("invalid", "Request exceeds the remote daemon body limit");
     if (response.status === 401) throw new ProviderError("invalid", "Remote daemon rejected its credential");
-    if (response.status === 403) throw new ProviderError("forbidden", "Remote directory access denied");
+    if (response.status === 403) throw new ProviderError("forbidden", "Remote access denied");
     if (response.status === 429) throw new ProviderError("capacity", "Remote daemon is at capacity");
-    if (response.status === 404) throw new ProviderError("not_found", "Remote operation was not found");
-    if (response.status === 409) throw new ProviderError("conflict", "Remote operation conflicts with an existing request");
+    if (response.status === 404) throw new ProviderError("not_found", "Remote resource was not found");
+    if (response.status === 409) throw new ProviderError("conflict", "Remote resource changed or conflicts with an existing request");
     throw new ProviderError("unknown", `Remote daemon returned HTTP ${response.status}`);
   }
   return {
@@ -32,6 +33,11 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       if (path !== undefined) query.set("path", path);
       if (includeHidden !== undefined) query.set("includeHidden", String(includeHidden));
       return directoryListing.parse(await (await request(`directories?${query}`)).json());
+    },
+    async file(args: z.input<typeof fileReadArgs>) {
+      const query = new URLSearchParams();
+      for (const [name, value] of Object.entries(fileReadArgs.parse(args))) if (value !== undefined) query.set(name, String(value));
+      return fileReadResult.parse(await (await request(`file?${query}`)).json());
     },
     async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
     async start(run: z.infer<typeof remoteRun>) {
