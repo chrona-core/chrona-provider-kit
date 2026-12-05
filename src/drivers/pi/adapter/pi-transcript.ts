@@ -14,7 +14,7 @@ const cursorSchema = z.object({
 type Cursor = z.infer<typeof cursorSchema>;
 export type PiTranscriptGap = { file: string; offset: number; bytes: number; reason: "record_too_large" | "item_too_large" | "malformed_record"; item?: number };
 export type PiTranscriptPage = { items: ProviderTranscriptItem[]; nextCursor: string | null; gaps: PiTranscriptGap[] };
-export type PiTranscriptPageInput = { sessionDir: string; limit: number; cursor?: string };
+export type PiTranscriptPageInput = { sessionDir: string; limit: number; cursor?: string; followFile?: string };
 function failure(code: "too_large" | "invalid" | "cursor_expired") {
   return Object.assign(new Error(`Pi transcript ${code}`), { code });
 }
@@ -32,11 +32,11 @@ function decode(value: string): Cursor {
     return cursorSchema.parse(JSON.parse(Buffer.from(value, "base64url").toString("utf8")));
   } catch { throw failure("invalid"); }
 }
-async function filesIn(sessionDir: string) {
-  return (await readdir(sessionDir, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
+async function filesIn(sessionDir: string, followFile?: string) {
+  return (await readdir(sessionDir, { recursive: followFile === undefined }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [] as string[];
     throw error;
-  })).filter(name => name.endsWith(".jsonl")).sort();
+  })).filter(name => name.endsWith(".jsonl") && (followFile === undefined || name === followFile)).sort();
 }
 
 type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
@@ -66,22 +66,24 @@ function parse(line: Buffer, file: string, offset: number): ProviderTranscriptIt
 
 
 /** Source ranges end at record boundaries; only oversized ranges may continue. */
-function* segments(data: Buffer, eof: boolean, skipping: boolean) {
+function* segments(data: Buffer, eof: boolean, skipping: boolean, follow: boolean) {
   for (let offset = 0; offset < data.length;) {
     const newline = data.indexOf(10, offset), end = newline < 0 ? data.length : newline + 1;
-    const gap = skipping || (newline < 0 && !eof && offset === 0);
-    // Retry an ordinary record from its start when it crosses the read window.
-    if (!gap && newline < 0 && !eof) return;
-    skipping = gap && newline < 0 && !eof;
+    const unfinished = newline < 0 && (!eof || follow);
+    const gap = skipping || (unfinished && offset === 0 && data.length === READ_BYTES);
+    // Retry an ordinary record from its start after the next read or append.
+    if (unfinished && !gap) return;
+    skipping = gap && unfinished;
     yield { end, gap, skip: skipping };
     offset = end;
   }
 }
-function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: string | null, limit: number): PiTranscriptPage {
+function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: string | null, limit: number, follow: boolean): PiTranscriptPage {
   const page: PiTranscriptPage = { items: [], gaps: [], nextCursor: null };
   const file = state.file, eof = state.offset + data.length >= size;
   function continuation(offset: number, item: number, skip: boolean) {
-    return state.offset + offset < size || item || skip
+    // A live reader retains the end-of-file position for the next append.
+    return follow || state.offset + offset < size || item || skip
       ? encode({ ...state, size, offset: state.offset + offset, item, skip }) : nextFileCursor;
   }
   const overhead = (nextCursor: string | null) => Buffer.byteLength(JSON.stringify({ items: [], gaps: [], nextCursor }));
@@ -94,7 +96,7 @@ function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: str
     if (gap) page.gaps.push(value as PiTranscriptGap); else page.items.push(value as ProviderTranscriptItem);
     return true;
   }
-  for (const segment of segments(data, eof, skipping)) {
+  for (const segment of segments(data, eof, skipping, follow)) {
     const { end, gap, skip } = segment;
     if (gap) {
       const gap: PiTranscriptGap = { file, offset: state.offset + offset, bytes: end - offset, reason: "record_too_large" };
@@ -140,9 +142,9 @@ function openCursorFile(path: string, continuing: boolean) {
     throw error;
   });
 }
-export async function piTranscriptPage({ sessionDir, limit, cursor }: PiTranscriptPageInput): Promise<PiTranscriptPage> {
+export async function piTranscriptPage({ sessionDir, limit, cursor, followFile }: PiTranscriptPageInput): Promise<PiTranscriptPage> {
   validateLimit(limit);
-  const files = await filesIn(sessionDir), position = cursor === undefined ? undefined : decode(cursor);
+  const files = await filesIn(sessionDir, followFile), position = cursor === undefined ? undefined : decode(cursor);
   const fileIndex = position ? files.indexOf(position.file) : 0;
   if (position && fileIndex < 0) throw failure("cursor_expired");
   const page: PiTranscriptPage = { items: [], nextCursor: null, gaps: [] };
@@ -165,7 +167,7 @@ export async function piTranscriptPage({ sessionDir, limit, cursor }: PiTranscri
         nextFileCursor = encode({ v: 1, file: nextFile, identity: `${nextStat.dev}:${nextStat.ino}`, offset: 0, size: nextStat.size, item: 0, skip: false });
       } finally { await next.close(); }
     }
-    return scanPage(data, state, stat.size, nextFileCursor, limit);
+    return scanPage(data, state, stat.size, nextFileCursor, limit, followFile !== undefined);
   } finally { await handle.close(); }
 }
 

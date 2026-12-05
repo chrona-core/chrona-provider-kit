@@ -81,6 +81,12 @@ process.stdin.on('data',chunk=>{
    if(mode==='crash'){process.stderr.write('crash '+'private-run-token');process.exit(7);}
    else if(mode==='malformed') process.stdout.write('not-json\\n');
    else if(mode==='partial') { const data=Buffer.from(JSON.stringify({type:'message_update',text:'你好\\u2028世界'})+'\\n'); process.stdout.write(data.subarray(0,43)); setTimeout(()=>{process.stdout.write(data.subarray(43));run();},10); }
+   else if(mode==='large-rpc') {
+    const image = { type:'image', mimeType:'image/png', data:'A'.repeat(3 * 1024 * 1024) };
+    const toolResults = Array.from({length:3}, () => ({ role:'toolResult', toolName:'read', content:[image] }));
+    process.stdout.write(JSON.stringify({type:'turn_end', toolResults}));
+    setTimeout(()=>{process.stdout.write('\\n');run();},10);
+   }
    else if(mode!=='hang') run();
   }
   if(c.type==='steer'||c.type==='follow_up'){queue++;reply(c);}
@@ -244,9 +250,9 @@ describe("Pi RPC provider", () => {
     expect((await f.commands()).find(c => c.message === "queued before streaming")).toMatchObject({ type: "prompt", streamingBehavior: "steer" });
     expect(await readFile(join(f.cwd, "completed-cycles.txt"), "utf8")).toBe("2");
   });
-  test.each(["partial", "malformed", "error", "crash"])("handles %s output", async mode => {
+  test.each(["partial", "large-rpc", "malformed", "error", "crash"])("handles %s output", async mode => {
     const f = await fixture(mode), result = await f.provider.start(f.input).done;
-    expect(result.outcome).toBe(mode === "partial" ? "finished" : "failed");
+    expect(result.outcome).toBe(mode === "partial" || mode === "large-rpc" ? "finished" : "failed");
     expect(result.error ?? "").not.toContain(f.input.token);
     if (mode === "error" || mode === "crash") expect(result.error).toContain("[redacted]");
   });

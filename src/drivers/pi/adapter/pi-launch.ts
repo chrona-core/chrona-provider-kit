@@ -23,6 +23,8 @@ export type PiProviderOptions = {
   idleTimeoutMs?: number;
   /** Native reply bound, primarily for trusted hosts/tests; no request is retried. Default 30 seconds. */
   nativeTimeoutMs?: number;
+  /** Internal callback after Pi confirms the execution session, before prompting. */
+  onSessionIdentified?: (sessionId: string) => void;
   /** Trusted launcher; closed must reject if its owned process tree cannot be proven stopped. */
   launch?: (input: PiProcessInput) => PiProcess;
   /** Absolute guardian resource path supplied by the trusted host. */

@@ -2,6 +2,7 @@ import { providerModelsV1 } from "@chrona/contracts/steward";
 import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";
+import type { PreviewRequest } from "./preview-bridge";
 import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
@@ -33,6 +34,17 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       if (path !== undefined) query.set("path", path);
       if (includeHidden !== undefined) query.set("includeHidden", String(includeHidden));
       return directoryListing.parse(await (await request(`directories?${query}`)).json());
+    },
+    async preview({ action, path, baseDir, revision, range }: PreviewRequest, signal: AbortSignal) {
+      const query = new URLSearchParams({ path, ...(baseDir && { baseDir }), ...(revision && { revision }), ...(action === "list" && { list: "1" }) });
+      try {
+        return await transport(`${endpoint}/v1/preview${action === "content" ? "/content" : ""}?${query}`, {
+          signal, redirect: "error", headers: { Authorization: `Bearer ${token}`, ...(range && { Range: range }) },
+        });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return Response.json({ code: "provider_offline" }, { status: 503 });
+      }
     },
     async file(args: z.input<typeof fileReadArgs>) {
       const query = new URLSearchParams();

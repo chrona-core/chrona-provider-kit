@@ -7,6 +7,10 @@ export class ProviderError extends Error {
   constructor(readonly code: "conflict" | "not_found" | "unknown" | "capacity" | "invalid" | "forbidden", message: string) { super(message); }
 }
 
+export class PreviewAccessError extends ProviderError {
+  constructor(readonly reason: 'directory_restricted' | 'permission_denied', message: string) { super('forbidden', message); }
+}
+
 export function digestOf(value: unknown) {
   const json = JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);

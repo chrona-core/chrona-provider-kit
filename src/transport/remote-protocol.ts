@@ -9,11 +9,12 @@ const callId = z.string().min(1).max(200);
 // callback handles and tool-delegation references stay on the bridge.
 export const remoteRun = runtimeStartSchema.pick({ prompt: true, systemPrompt: true, deadline: true,
   sessionId: true, model: true, providerOptions: true }).extend({
-  operationId, contextKey: sha256, cwd: z.string().min(1).max(8192).optional(), tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
+  beforeAgentStart: z.literal(true).optional(), operationId, contextKey: sha256, cwd: z.string().min(1).max(8192).optional(), tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
 }).strict();
 export const remoteStart = z.object({ digest: sha256, run: remoteRun }).strict();
 const directoryPolicy = z.strictObject({ mode: z.enum(["unrestricted", "restricted"]), allowedRoots: z.array(z.string()) });
 export const remoteHealth = runtimeHealthSchema.extend({
+  beforeAgentStart: z.literal(true).optional(),
   hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1),
   drivers: z.array(z.strictObject({ driver: z.string(), label: z.string(), available: z.boolean(),
     capabilities: z.strictObject({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional() }),
@@ -37,6 +38,7 @@ export const remoteEvent = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("transcript_item"), item: transcriptItem }).strict(),
   z.object({ kind: z.literal("live_partial"), text: z.string() }).strict(),
   z.object({ kind: z.literal("tool_call"), callId, name: toolName, args: z.record(z.string(), z.json()), key: z.string().min(1).max(200), timeoutSeconds: z.number().int().min(1).max(86_430).optional() }).strict(),
+  z.object({ kind: z.literal("before_agent_start"), callId }).strict(),
   z.object({ kind: z.literal("settled"), outcome: remoteOutcome }).strict(),
 ]);
 export const sequence = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);

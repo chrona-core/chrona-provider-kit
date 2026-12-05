@@ -10,7 +10,7 @@ test("bounded preview reads text and images inside the configured directory", as
   try {
     const root = join(parent, "workspace");
     await mkdir(root);
-    const browser = await createDirectoryBrowser(root);
+    const browser = await createDirectoryBrowser(root, [root]);
     const read = (args: Parameters<typeof fileReadArgs.parse>[0]) => readBoundedFile(browser, fileReadArgs.parse(args));
     const text = "a".repeat(32_767) + "中文\n";
     await writeFile(join(root, "text.log"), text);
@@ -32,6 +32,10 @@ test("bounded preview reads text and images inside the configured directory", as
     await writeFile(join(parent, "out.txt"), "outside");
     await symlink(join(parent, "out.txt"), join(root, "link"));
     await expect(read({ path: "link" })).rejects.toMatchObject({ code: "forbidden" });
+    const unrestricted = await createDirectoryBrowser(root);
+    const outside = join(parent, "out.txt");
+    expect(await readBoundedFile(unrestricted, fileReadArgs.parse({ path: outside }))).toMatchObject({ chunk: "outside" });
+    expect(await readBoundedFile(unrestricted, fileReadArgs.parse({ path: "out.txt", baseDir: parent }))).toMatchObject({ chunk: "outside" });
     await expect(read({ path: "." })).rejects.toMatchObject({ code: "invalid" });
     await expect(read({ path: "missing" })).rejects.toMatchObject({ code: "not_found" });
   } finally { await rm(parent, { recursive: true, force: true }); }

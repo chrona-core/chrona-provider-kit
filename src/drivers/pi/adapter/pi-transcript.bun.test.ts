@@ -170,6 +170,33 @@ test("Pi cursors allow append, reject malformed/foreign/replaced/truncated files
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 
+test("Pi follows only the selected main log and retains its EOF cursor across appends", async () => {
+  const sessionDir = await mkdtemp("/tmp/chrona-pi-follow-");
+  try {
+    const file = "main.jsonl", path = join(sessionDir, file);
+    const firstRecord = assistant("old main");
+    await writeFile(path, firstRecord);
+    await mkdir(join(sessionDir, "subagents"));
+    await writeFile(join(sessionDir, "subagents", "child.jsonl"), assistant("child reply"));
+    await writeFile(join(sessionDir, "z-other.jsonl"), assistant("other session"));
+    const first = await piTranscriptPage({ sessionDir, followFile: file, limit: 300 });
+    expect(first.items.map(item => item.kind === "text" && item.text)).toEqual(["old main"]);
+    expect(first.nextCursor).not.toBeNull();
+    const idle = await piTranscriptPage({ sessionDir, followFile: file, limit: 300, cursor: first.nextCursor! });
+    expect(idle).toEqual({ items: [], gaps: [], nextCursor: first.nextCursor });
+    const appended = assistant("new main");
+    await appendFile(path, appended.slice(0, -2));
+    const unfinished = await piTranscriptPage({ sessionDir, followFile: file, limit: 300, cursor: idle.nextCursor! });
+    expect(unfinished.items).toEqual([]);
+    expect(unfinished.gaps).toEqual([]);
+    await appendFile(path, appended.slice(-2));
+    const next = await piTranscriptPage({ sessionDir, followFile: file, limit: 300, cursor: unfinished.nextCursor! });
+    expect(next.items).toMatchObject([{ id: `${file}:${Buffer.byteLength(firstRecord)}:0`, text: "new main" }]);
+    expect(next.nextCursor).not.toBe(idle.nextCursor);
+    expect(await piTranscriptPage({ sessionDir, followFile: file, limit: 300, cursor: next.nextCursor! })).toEqual({ items: [], gaps: [], nextCursor: next.nextCursor });
+  } finally { await rm(sessionDir, { recursive: true, force: true }); }
+});
+
 test("Pi measures serialized UTF-8 bytes including escapes and fits complete items near the page boundary", async () => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-byte-boundary-");
   try {

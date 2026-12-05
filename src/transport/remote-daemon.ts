@@ -1,8 +1,9 @@
+import { previewFailure } from "./preview-bridge";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
-import { fileReadArgs, readBoundedFile } from "./files";
+import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
@@ -51,7 +52,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       if (JSON.stringify(event).includes(JSON.stringify(token).slice(1, -1))) throw new ProviderError("invalid", "Tool request contains a transport credential");
     } else if (event.kind === "transcript_item" || event.kind === "live_partial") {
       event = redactTranscript(event, secrets);
-    } else if (event.outcome.error) {
+    } else if (event.kind === "settled" && event.outcome.error) {
       event = { ...event, outcome: { ...event.outcome, error: redact(event.outcome.error, secrets) } };
     }
     operations.record(id, event);
@@ -126,6 +127,17 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
         const { path } = directoryArgs.parse({ path: url.searchParams.get("path") ?? undefined });
         return Response.json(redactTranscript(await directories.list(path, hidden === "true"), secrets));
       }
+      if (route === "GET /v1/preview" && directories) {
+        const { list, ...query } = Object.fromEntries(url.searchParams);
+        const args = previewPathArgs.parse(query);
+        const entry = await describePreviewPath(directories, args);
+        const result = list === "1" && entry.kind === "directory" ? await directories.list(entry.path, false, true) : entry;
+        return Response.json(result, { headers: { "cache-control": "no-store" } });
+      }
+      if (route === "GET /v1/preview/content" && directories) {
+        const { revision, ...query } = Object.fromEntries(url.searchParams);
+        return await streamPreviewFile(directories, previewPathArgs.parse(query), z.string().min(1).max(160).parse(revision), request.signal, request.headers.get("range") ?? undefined);
+      }
       if (route === "GET /v1/file" && directories) {
         const args = Object.fromEntries(url.searchParams);
         const file = await readBoundedFile(directories, fileReadArgs.parse({ ...args,
@@ -154,6 +166,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       if (request.method === "POST" && ["abort", "inject", "tool-result", "release"].includes(action)) return await control(request, id, action);
       throw new ProviderError("not_found", "Endpoint not found");
     } catch (error) {
+      if (directories && ["/v1/preview", "/v1/preview/content"].includes(new URL(request.url).pathname)) return previewFailure(error);
       if (error instanceof z.ZodError || error instanceof SyntaxError) return Response.json({ error: "invalid" }, { status: 400 });
       if (error instanceof ProviderError) return Response.json({ error: error.code }, { status: statusCode[error.code] });
       report("request_failed", error);

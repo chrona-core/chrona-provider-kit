@@ -1,8 +1,9 @@
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
+import { Readable } from "node:stream";
 import { extname, isAbsolute, relative, resolve, sep, basename } from "node:path";
 import { z } from "zod";
-import { ProviderError } from "../shell/operations";
+import { PreviewAccessError, ProviderError } from "../shell/operations";
 import type { DirectoryBrowser } from "./directories";
 
 export const MAX_FILE_CHUNK_BYTES = 32_768;
@@ -30,7 +31,7 @@ function within(root: string, path: string) {
 function fileError(error: unknown): never {
   const code = (error as NodeJS.ErrnoException).code;
   if (code === "ENOENT" || code === "ENOTDIR") throw new ProviderError("not_found", "File was not found");
-  if (code === "ELOOP" || code === "EACCES" || code === "EPERM") throw new ProviderError("forbidden", "File access denied");
+  if (code === "ELOOP" || code === "EACCES" || code === "EPERM") throw new PreviewAccessError('permission_denied', 'File access denied');
   throw error;
 }
 
@@ -60,25 +61,89 @@ function fileRevision(info: { dev: bigint; ino: bigint; size: bigint; mtimeNs: b
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
-export async function readBoundedFile(browser: DirectoryBrowser, args: FileReadArgs): Promise<FileReadResult> {
+export const previewPathArgs = fileReadArgs.pick({ path: true, baseDir: true });
+
+export async function openPreviewPath(browser: DirectoryBrowser, args: z.infer<typeof previewPathArgs>) {
   if (args.path.includes("\0") || args.baseDir?.includes("\0")) throw new ProviderError("invalid", "Invalid file path");
-  const roots = browser.policy.mode === "restricted" ? browser.policy.allowedRoots : [browser.defaultCwd];
-  const allowed = (path: string) => roots.some(root => within(root, path));
+  const allowed = (path: string) => browser.policy.mode === "unrestricted" ||
+    browser.policy.allowedRoots.some(root => within(root, path));
   const candidate = isAbsolute(args.path) ? args.path : resolve(await browser.resolve(args.baseDir ?? browser.defaultCwd), args.path);
   const path = await realpath(candidate).catch(fileError);
-  if (!allowed(path)) throw new ProviderError("forbidden", "File is outside the allowed roots");
+  if (!allowed(path)) throw new PreviewAccessError('directory_restricted', 'File is outside the allowed roots');
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(fileError);
   try {
     const info = await handle.stat({ bigint: true });
-    if (info.isDirectory()) throw new ProviderError("invalid", "Expected a file, received a directory");
-    if (!info.isFile()) throw new ProviderError("forbidden", "Only regular files can be previewed");
+    if (!info.isFile() && !info.isDirectory()) throw new ProviderError("forbidden", "Only regular files and directories can be previewed");
     const openedPath = process.platform === "linux" ? await realpath(`/proc/self/fd/${handle.fd}`).catch(fileError) : await realpath(path).catch(fileError);
     if (!allowed(openedPath) || openedPath !== path) throw new ProviderError("forbidden", "File path changed during open");
+    return { handle, info, path };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function previewHeader(handle: Awaited<ReturnType<typeof open>>, size: number) {
+  const bytes = Buffer.alloc(Math.min(size, 512));
+  return bytes.subarray(0, (await handle.read(bytes, 0, bytes.length, 0)).bytesRead);
+}
+
+export async function describePreviewPath(browser: DirectoryBrowser, args: z.infer<typeof previewPathArgs>) {
+  const { handle, info, path } = await openPreviewPath(browser, args);
+  try {
+    if (info.isDirectory()) return { kind: "directory" as const, path, name: basename(path) || path };
+    const size = Number(info.size), header = await previewHeader(handle, size);
+    const image = imageMime(header, path);
+    const kind = image ? "image" as const : looksBinary(header) ? "binary" as const : "text" as const;
+    return { kind, path, name: basename(path), size, revision: fileRevision(info),
+      mime: image ?? (kind === "text" ? "text/plain" : "application/octet-stream") };
+  } finally { await handle.close(); }
+}
+
+export async function streamPreviewFile(browser: DirectoryBrowser, args: z.infer<typeof previewPathArgs>, revision: string, signal: AbortSignal, range?: string) {
+  const { handle, info, path } = await openPreviewPath(browser, args);
+  try {
+    signal.throwIfAborted();
+    if (!info.isFile() || fileRevision(info) !== revision) throw new ProviderError("conflict", "File changed during preview");
+    const size = Number(info.size), header = await previewHeader(handle, size);
+    const mime = imageMime(header, path) ?? (looksBinary(header) ? "application/octet-stream" : "text/plain; charset=utf-8");
+    const headers = new Headers({ "content-type": mime, "cache-control": "private, no-store", "accept-ranges": "bytes",
+      "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'" });
+    let start = 0, end = size - 1;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      const first = match?.[1], last = match?.[2];
+      if (first) { start = Number(first); if (last) end = Math.min(end, Number(last)); }
+      else if (last && Number(last) > 0) start = Math.max(0, size - Number(last));
+      else start = size;
+      if (start >= size || end < start) {
+        await handle.close();
+        headers.set("content-range", `bytes */${size}`);
+        return new Response(null, { status: 416, headers });
+      }
+      headers.set("content-range", `bytes ${start}-${end}/${size}`);
+    }
+    headers.set("content-length", String(end - start + 1));
+    if (!size) {
+      await handle.close();
+      return new Response(null, { headers });
+    }
+    const stream = handle.createReadStream({ start, end, signal });
+    return new Response(Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>, { status: range ? 206 : 200, headers });
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+export async function readBoundedFile(browser: DirectoryBrowser, args: FileReadArgs): Promise<FileReadResult> {
+  const { handle, info, path } = await openPreviewPath(browser, args);
+  try {
+    if (info.isDirectory()) throw new ProviderError("invalid", "Expected a file, received a directory");
     const revision = fileRevision(info), size = Number(info.size);
     if (args.revision !== undefined && args.revision !== revision) throw new ProviderError("conflict", "File changed during preview");
     if (args.offset > size) throw new ProviderError("invalid", "Offset is beyond the end of the file");
-    const head = Buffer.alloc(Math.min(size, 512));
-    const header = head.subarray(0, (await handle.read(head, 0, head.length, 0)).bytesRead);
+    const header = await previewHeader(handle, size);
     const mime = imageMime(header, path);
     const buffer = Buffer.alloc(Math.min(size - args.offset, args.maxBytes));
     const bytes = buffer.subarray(0, (await handle.read(buffer, 0, buffer.length, args.offset)).bytesRead);

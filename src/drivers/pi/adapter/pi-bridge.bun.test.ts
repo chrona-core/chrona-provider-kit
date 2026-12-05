@@ -4,6 +4,8 @@ import bridge from "../resources/chrona-tools";
 
 test("Pi registers the injected tools and forwards keyed requests over the Run channel", async () => {
   const requests: unknown[] = [];
+  let bound = Promise.withResolvers<void>();
+  let heldHook: PromiseWithResolvers<{ id: string; binding: string }> | undefined;
   const parameters = { type: "object", properties: { text: { type: "string" } }, required: ["text"] };
   const namespace = { name: "module_demo", description: "Demo tools" };
   const definition = { name: "m_demo_echo", description: " Echo text\r\nMore details. ", parameters, namespace };
@@ -11,7 +13,13 @@ test("Pi registers the injected tools and forwards keyed requests over the Run c
   const definitions = [definition, receipt, ...Array.from({ length: 102 }, (_, i) => ({ ...definition, name: `m_demo_tool_${i}` })),
     { ...definition, name: "m_author_submit", minimumWaitSeconds: 86_430 }];
   const channel = await createLoopbackChannel({ onMessage(raw) {
-    const { id, request } = raw as { id: string; request: { args: { text: string } } };
+    const { id, request, hook, binding, bound: acknowledged } = raw as { id: string; request: { args: { text: string } }; hook?: string; binding: string; bound?: string | null };
+    if (acknowledged !== undefined) { bound.resolve(); return; }
+    if (hook) {
+      if (heldHook) heldHook.resolve({ id, binding });
+      else channel.send({ id, output: [{ system: "QQ role", reference: "One-turn reference" }] });
+      return;
+    }
     requests.push(request);
     if (request.args.text === "fail") channel.send({ id, error: "forbidden: tool is outside the Run binding" });
     else channel.send({ id, output: { text: request.args.text } });
@@ -22,8 +30,14 @@ test("Pi registers the injected tools and forwards keyed requests over the Run c
   try {
     const tools: Parameters<Parameters<typeof bridge>[0]["registerTool"]>[0][] = [];
     let onStart: (() => void) | undefined;
+    let beforeStart!: (event: { systemPrompt: string }) => Promise<{ systemPrompt: string } | undefined>;
+    let context!: (event: { messages: unknown[] }) => { messages: unknown[] } | undefined;
     let active = ["read"];
-    await Promise.all([bridge({ registerTool: tool => tools.push(tool), on: (_event, handler) => { onStart = handler; },
+    await Promise.all([bridge({ registerTool: tool => tools.push(tool), on: (event, handler) => {
+      if (event === "session_start") onStart = handler as typeof onStart;
+      if (event === "before_agent_start") beforeStart = handler as typeof beforeStart;
+      if (event === "context") context = handler as typeof context;
+    },
       getActiveTools: () => active, setActiveTools: names => { active = names; } }),
     channel.ready.then(() => channel.send({ deferred: true, tools: definitions }))]);
     onStart!();
@@ -47,6 +61,29 @@ test("Pi registers the injected tools and forwards keyed requests over the Run c
     const result = await tool.execute("large-result", { text: longText });
     expect(result.content[0]?.text).toContain("[Chrona tool result truncated");
     expect(result.structuredContent).toEqual({ text: `${"x".repeat(31_000)}[redacted]tail` });
+    const messages = [{ role: "user", content: "  Exact user text\n" }];
+    expect(await beforeStart({ systemPrompt: "Base" })).toEqual({ systemPrompt: "Base\n\nQQ role" });
+    expect(context({ messages })?.messages).toEqual([...messages, expect.objectContaining({ role: "custom", content: expect.stringContaining("One-turn reference") })]);
+    expect(messages).toHaveLength(1);
+    for (const binding of [null, "next-run"]) {
+      bound = Promise.withResolvers<void>();
+      channel.send({ binding });
+      await bound.promise;
+      expect(context({ messages })).toBeUndefined();
+    }
+    heldHook = Promise.withResolvers();
+    const pendingHook = beforeStart({ systemPrompt: "Next prompt" });
+    const oldRequest = await heldHook.promise;
+    expect(oldRequest.binding).toBe("next-run");
+    bound = Promise.withResolvers<void>();
+    channel.send({ binding: "replacement-run" });
+    await bound.promise;
+    channel.send({ id: oldRequest.id, output: [{ system: "Stale instruction", reference: "Stale data" }] });
+    expect(await pendingHook).toBeUndefined();
+    expect(context({ messages })).toBeUndefined();
+    heldHook = undefined;
+    expect(await beforeStart({ systemPrompt: "Replacement prompt" })).toEqual({ systemPrompt: "Replacement prompt\n\nQQ role" });
+    expect(context({ messages })?.messages).toEqual([...messages, expect.objectContaining({ content: expect.stringContaining("One-turn reference") })]);
   } finally {
     for (const [i, key] of ["CHRONA_TOOL_CHANNEL", "CHRONA_TOOL_CHANNEL_TOKEN"].entries()) {
       if (env[i] === undefined) delete process.env[key];

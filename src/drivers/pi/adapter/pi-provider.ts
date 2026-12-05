@@ -32,11 +32,15 @@ function discard(sessions: Sessions, session: Session) {
 const object = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 const liveReplies = new Map<string, { owner: object; item: ProviderTranscriptItem }>();
 
+export function readPiLiveReply(input: { sessionDir: string; runId?: string }) {
+  const reply = liveReplies.get(input.sessionDir);
+  return reply && reply.item.id === input.runId ? reply.item : undefined;
+}
+
 export async function readPiTranscript(input: { sessionDir: string; limit: number; runId?: string }) {
   const history = await piTranscript(input);
-  const reply = liveReplies.get(input.sessionDir);
-  if (!reply || reply.item.id !== input.runId) return history;
-  const item = reply.item;
+  const item = readPiLiveReply(input);
+  if (!item) return history;
   let bytes = Buffer.byteLength(JSON.stringify(history)) + Buffer.byteLength(JSON.stringify(item)) + 1;
   while (history.length && (history.length >= input.limit || bytes > PI_TRANSCRIPT_MAX_BYTES)) {
     bytes -= Buffer.byteLength(JSON.stringify(history.shift())) + 1;
@@ -61,10 +65,8 @@ function rpcLines(receive: (value: unknown) => void, fail: (message: string) => 
     while ((newline = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, newline).replace(/\r$/, ""); buffer = buffer.slice(newline + 1);
       if (!line.trim()) continue;
-      if (line.length > 8 * 1024 * 1024) { fail("Pi RPC record too large"); break; }
       try { receive(JSON.parse(line)); } catch { fail("Malformed Pi RPC JSON"); break; }
     }
-    if (buffer.length > 8 * 1024 * 1024) { buffer = ""; fail("Pi RPC record too large"); }
   };
 }
 function messageError(message: RecordValue): string | null {
@@ -426,7 +428,10 @@ class PiRun {
       const selected = this.input.model.includes("/") ? `${model.provider}/${model.id}` : model.id;
       if (selected !== this.input.model) throw new Error("Pi selected a different model than the authorized build");
     }
-    if (typeof state.sessionId === "string") this.sessionId = state.sessionId;
+    if (typeof state.sessionId === "string") {
+      this.sessionId = state.sessionId;
+      config.options.onSessionIdentified?.(state.sessionId);
+    }
     const session = this.session!;
     const resources = session.resources ??= await this.send("get_commands");
     const report = this.events?.resources(config.version, resources.commands,
@@ -463,7 +468,7 @@ class PiRun {
       const browser = config.browserExtension ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
       const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
-        config.options.executionMode, browser, resolve(this.input.cwd), args, this.input.resources, this.input.content ?? [], this.toolDefinitions()]);
+        config.options.executionMode, browser, resolve(this.input.cwd), args, this.input.resources, this.input.content ?? [], Boolean(this.input.beforeAgentStart), this.toolDefinitions()]);
       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
       const warm = this.resumeSessionId && this.sessions?.get(this.resumeSessionId);
       if (warm && this.sessions) {
@@ -484,7 +489,7 @@ class PiRun {
       if (profileOverlaps(config.agentDir, resolve(this.input.cwd))) { this.stop("unavailable", "Pi profile must be separate from the working directory"); return; }
       if (this.input.resources === "configured" || this.input.content?.length) prepareContent(this.input);
       let session: Session | undefined;
-      if (this.input.tools?.length) await this.openToolChannel(config, raw => session?.owner?.receiveTool(raw));
+      if (this.input.tools?.length || this.input.beforeAgentStart) await this.openToolChannel(config, raw => session?.owner?.receiveTool(raw));
       if (this.inactive()) return;
       const child = (config.options.launch ?? launchPiProcess)({ file: config.command,
         args: piArguments(config, this.input, this.input.systemPrompt, browser), cwd: resolve(this.input.cwd), helperPath: config.options.processHelper,
@@ -504,9 +509,9 @@ class PiRun {
     return this.input.tools?.map(({ reference: _reference, ...definition }) => definition) ?? [];
   }
   private async openToolChannel(config: PiLaunchConfig, onMessage: (raw: unknown) => void) {
-    const { tools, callTool } = this.input;
-    if (new Set(tools?.map(tool => tool.name)).size !== tools?.length) throw new Error("Pi Run tool names collide");
-    if (!callTool) throw new Error("Pi Run tool callback is missing");
+    const { tools = [], callTool } = this.input;
+    if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("Pi Run tool names collide");
+    if (tools.length && !callTool) throw new Error("Pi Run tool callback is missing");
     const channel = await createLoopbackChannel({ onMessage });
     if (this.inactive()) { await channel.close(); return; }
     this.toolChannel = channel;
@@ -525,9 +530,18 @@ class PiRun {
     } finally { this.toolBinding = undefined; }
   }
   private receiveTool(raw: unknown) {
-    const { id, request, binding, bound } = object(raw);
+    const { id, request, binding, bound, hook } = object(raw);
     if (this.toolBinding && bound === this.boundTools) { this.toolBinding.resolve(); return; }
     if (this.inactive() || this.sessions && (this.boundTools === null || binding !== this.boundTools)) return;
+    if (hook === "before-agent-start" && typeof id === "string") {
+      const channel = this.toolChannel!;
+      void Promise.resolve().then(() => this.input.beforeAgentStart?.() ?? []).then(output => {
+        if (channel.connected()) channel.send({ id, output });
+      }).catch(() => {
+        if (channel.connected()) channel.send({ id, error: "Run hook unavailable" });
+      });
+      return;
+    }
     const parsed = runtimeToolCallSchema.safeParse(request);
     if (typeof id !== "string" || !parsed.success) throw new Error("Invalid Pi tool channel request");
     const channel = this.toolChannel!;

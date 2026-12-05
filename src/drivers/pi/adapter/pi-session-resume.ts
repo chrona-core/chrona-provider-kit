@@ -20,19 +20,30 @@ async function sessionHeader(path: string): Promise<{ type?: unknown; id?: unkno
   } finally { await file.close(); }
 }
 
-/** Execution resumes must not let --session-id silently create an empty context. */
-export async function validatePiSessionResume(input: { sessionDir: string; sessionId: string; cwd: string }): Promise<string | null> {
-  let entries;
-  try { entries = await readdir(input.sessionDir, { withFileTypes: true }); }
-  catch { return "Pi resume context is missing or unreadable"; }
+async function locatePiSession(input: { sessionDir: string; sessionId: string; cwd: string }) {
+  const entries = await readdir(input.sessionDir, { withFileTypes: true });
   let mismatchedCwd = false;
   for (const entry of entries.filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))) {
     let header;
     try { header = await sessionHeader(join(input.sessionDir, entry.name)); }
     catch { continue; } // Unrelated corrupt files are not resume candidates.
     if (header?.type !== "session" || header.id !== input.sessionId) continue;
-    if (typeof header.cwd === "string" && isAbsolute(header.cwd) && resolve(header.cwd) === resolve(input.cwd)) return null;
+    if (typeof header.cwd === "string" && isAbsolute(header.cwd) && resolve(header.cwd) === resolve(input.cwd)) return { file: entry.name, mismatchedCwd: false };
     mismatchedCwd = true;
   }
-  return mismatchedCwd ? "Pi resume context cwd does not match the authorized working directory" : "Pi resume context is missing or invalid for the requested session ID";
+  return { file: null, mismatchedCwd };
+}
+
+/** Locate the main log by its session header, never by a child log's filename. */
+export async function findPiSessionFile(input: { sessionDir: string; sessionId: string; cwd: string }): Promise<string | null> {
+  return (await locatePiSession(input)).file;
+}
+
+/** Execution resumes must not let --session-id silently create an empty context. */
+export async function validatePiSessionResume(input: { sessionDir: string; sessionId: string; cwd: string }): Promise<string | null> {
+  try {
+    const { file, mismatchedCwd } = await locatePiSession(input);
+    if (file) return null;
+    return mismatchedCwd ? "Pi resume context cwd does not match the authorized working directory" : "Pi resume context is missing or invalid for the requested session ID";
+  } catch { return "Pi resume context is missing or unreadable"; }
 }

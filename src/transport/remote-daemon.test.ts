@@ -8,8 +8,10 @@ import { createRemoteClient, createRemoteDaemon, digestOf, eventFrame, openTrans
 
 const token = "synthetic-daemon-secret-ff6839";
 const run = { operationId: "run-a", contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [] };
+const transport = (send: (...args: Parameters<typeof fetch>) => Promise<Response>): typeof fetch =>
+  Object.assign(send, { preconnect: fetch.preconnect });
 
-test("authenticated start attaches to a durable claim and reconnect replays only missing events", async () => {
+test("[PKIT-004] authenticated start attaches to a durable claim and reconnect replays only missing events", async () => {
   const directory = await mkdtemp(join(tmpdir(), "chrona-kit-"));
   const journal = join(directory, "operations.db");
   const done = Promise.withResolvers<RemoteOutcome>();
@@ -44,6 +46,8 @@ test("authenticated start attaches to a durable claim and reconnect replays only
     expect(JSON.stringify(first)).toContain("[redacted]");
     expect(await events(1)).toEqual(first.slice(1));
     expect(await (await request("operations/run-a/status")).json()).toEqual({ operationId: "run-a", outcome: null, failure: false });
+    expect((await request("operations/run-a/release", {})).status).toBe(409);
+    expect(await events(0)).toEqual(first);
     expect((await request("operations/run-a/abort", {})).status).toBe(200);
     expect(await events(2)).toEqual([]);
     done.resolve({ outcome: "failed", sessionId: null, error: token });
@@ -53,6 +57,7 @@ test("authenticated start attaches to a durable claim and reconnect replays only
     daemon.close();
     daemon = createRemoteDaemon({ driver, token, journal });
     expect(await events(2)).toEqual(settled);
+    expect(await (await request("operations/run-a/status")).json()).toEqual({ operationId: "run-a", outcome: { outcome: "failed", sessionId: null, error: "[redacted]" }, failure: false });
     expect((await start()).status).toBe(200);
     expect(launches).toBe(1);
     expect((await request("operations/run-a/release", {})).status).toBe(200);
@@ -68,7 +73,7 @@ test("authenticated start attaches to a durable claim and reconnect replays only
   }
 });
 
-test("a claim reopened without exit evidence remains unknown", async () => {
+test("[PKIT-004] [PKIT-005] a claim reopened without exit evidence remains unknown", async () => {
   const directory = await mkdtemp(join(tmpdir(), "chrona-kit-"));
   const journal = join(directory, "operations.db");
   let launches = 0;
@@ -98,6 +103,59 @@ test("a claim reopened without exit evidence remains unknown", async () => {
   }
 });
 
+test("[PKIT-005] cancels a claimed launch and frees active capacity only after terminal evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "chrona-kit-cancel-"));
+  const entered = Promise.withResolvers<void>(), allowLaunch = Promise.withResolvers<void>(), prevented = Promise.withResolvers<void>();
+  const confirmed = Promise.withResolvers<RemoteOutcome>();
+  const launches: string[] = [], stops: string[] = [];
+  const driver: AgentDriver = {
+    async health() { throw new Error("Unexpected health call"); }, async listModels() { return []; },
+    async startSession(input, _emit, beforeLaunch) {
+      if (input.operationId === "prepare") {
+        entered.resolve();
+        await allowLaunch.promise;
+        try { beforeLaunch(); }
+        catch (error) { prevented.resolve(); throw error; }
+      } else beforeLaunch();
+      launches.push(input.operationId);
+      return { done: input.operationId === "active" ? confirmed.promise : new Promise<RemoteOutcome>(() => {}),
+        async inject() {}, async abort() { stops.push(input.operationId); }, async toolResult() {} };
+    },
+  };
+  const daemon = createRemoteDaemon({ driver, token, journal: join(directory, "operations.db") });
+  const client = createRemoteClient("http://daemon", token, transport((url, options) => daemon.fetch(new Request(url, options))));
+  const input = (operationId: string) => ({ ...run, operationId });
+  try {
+    await client.start(input("prepare"));
+    await entered.promise;
+    expect(await client.abort("prepare")).toEqual({ requested: true });
+    expect((await client.status("prepare")).outcome).toEqual({ outcome: "failed", sessionId: null, error: "Remote launch cancelled before dispatch" });
+    allowLaunch.resolve();
+    await prevented.promise;
+    expect(await client.abort("prepare")).toEqual({ requested: true });
+    expect(await client.start(input("prepare"))).toEqual({ operationId: "prepare" });
+    expect(launches).toEqual([]);
+    for (let index = 0; index < 63; index++) await client.start(input(`held-${index}`));
+    await client.start(input("active"));
+    expect(await client.abort("active")).toEqual({ requested: true });
+    expect(stops).toEqual(["active"]);
+    expect(await client.status("active")).toEqual({ operationId: "active", outcome: null, failure: false });
+    await expect(client.start(input("replacement"))).rejects.toMatchObject({ code: "capacity" });
+    const terminal = { outcome: "failed", sessionId: null, error: "Driver confirmed stop" } as const;
+    confirmed.resolve(terminal);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect((await client.status("active")).outcome).toEqual(terminal);
+    expect(await client.abort("active")).toEqual({ requested: true });
+    expect(stops).toEqual(["active"]);
+    expect(await client.start(input("replacement"))).toEqual({ operationId: "replacement" });
+    expect(launches).toHaveLength(65);
+  } finally {
+    allowLaunch.resolve();
+    daemon.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("transcript mirror deduplicates and pages complete records forward within its byte window", async () => {
   const directory = await mkdtemp(join(tmpdir(), "chrona-transcript-"));
   const store = openTranscriptStore(directory, [token]);
@@ -115,7 +173,7 @@ test("transcript mirror deduplicates and pages complete records forward within i
   }
 });
 
-test("long-polled events wake immediately when a new frame arrives", async () => {
+test("[PKIT-003] client and daemon preserve structured results, early event wake-up, and request failures", async () => {
   const directory = await mkdtemp(join(tmpdir(), "chrona-kit-wait-"));
   const journal = join(directory, "operations.db");
   const done = Promise.withResolvers<RemoteOutcome>();
@@ -127,26 +185,57 @@ test("long-polled events wake immediately when a new frame arrives", async () =>
     async startSession(_run, emit, beforeLaunch) {
       beforeLaunch();
       emitEvent = emit;
-      return { done: done.promise, async inject() {}, async abort() {}, async toolResult() {} };
+      return { done: done.promise, async inject(message) { expect(message).toBe("continue"); }, async abort() {}, async toolResult() {} };
     },
   };
   const daemon = createRemoteDaemon({ driver, token, journal });
-  const request = (path: string, body?: unknown) => daemon.fetch(new Request(`http://daemon/v1/${path}`, {
-    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined,
-  }));
+  const endpoint = "http://daemon";
+  const request = transport((input, init) => daemon.fetch(new Request(input, init)));
+  const client = createRemoteClient(endpoint, token, request);
+  const denied = createRemoteClient(endpoint, "wrong-fixture-token", request);
   try {
-    expect((await request("operations/start", { run, digest: digestOf(run) })).status).toBe(200);
+    await expect(denied.health()).rejects.toMatchObject({ code: "invalid", message: "Remote daemon rejected its credential" });
+    expect(await client.health()).toMatchObject({ name: "fake", available: true, workspaceRoot: "/remote" });
+    expect(await client.start(run)).toEqual({ operationId: run.operationId });
     await new Promise<void>(resolve => setImmediate(resolve));
+    await expect(client.start({ ...run, prompt: "different" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(client.start({ ...run, operationId: "custom-cwd", cwd: "/remote" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(client.status("missing")).rejects.toMatchObject({ code: "not_found" });
+    await expect(client.inject(run.operationId, "")).rejects.toMatchObject({ code: "invalid" });
+    expect(await client.inject(run.operationId, "continue")).toEqual({ accepted: true });
+    expect(await client.status(run.operationId)).toEqual({ operationId: run.operationId, outcome: null, failure: false });
     const startedAt = Date.now();
-    const waiting = request("operations/run-a/events?afterSeq=0&waitMs=5000");
+    const waiting = client.events(run.operationId, 0, { waitMs: 5000 });
     setTimeout(() => emitEvent({ kind: "transcript_item", item: { kind: "text", at: "now", text: "woke" } }), 40);
-    const response = await waiting;
+    const frames = await waiting;
     expect(Date.now() - startedAt).toBeLessThan(1500);
-    const frames = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => eventFrame.parse(JSON.parse(line.slice(6))));
-    expect(frames).toHaveLength(1);
-    expect(frames[0]?.event).toMatchObject({ kind: "transcript_item", item: { text: "woke" } });
-    done.resolve({ outcome: "finished", sessionId: null, error: null });
+    expect(frames).toEqual([{ seq: 1, event: { kind: "transcript_item", item: { kind: "text", at: "now", text: "woke" } } }]);
+    expect(await client.abort(run.operationId)).toEqual({ requested: true });
+    const outcome = { outcome: "finished", sessionId: null, error: null } as const;
+    done.resolve(outcome);
     await new Promise<void>(resolve => setImmediate(resolve));
+    expect(await client.events(run.operationId, 1)).toEqual([{ seq: 2, event: { kind: "settled", outcome } }]);
+    expect(await client.status(run.operationId)).toEqual({ operationId: run.operationId, outcome, failure: false });
+    expect(await client.release(run.operationId)).toEqual({ released: true });
+
+    const discontinuous = createRemoteClient(endpoint, token, transport(async () => new Response(
+      `data: ${JSON.stringify({ seq: 4, event: { kind: "settled", outcome } })}\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    )));
+    await expect(discontinuous.events(run.operationId, 2)).rejects.toMatchObject({ code: "unknown", message: "Remote event sequence is discontinuous" });
+    const failed = createRemoteClient(endpoint, token, transport(async () => { throw new TypeError("loopback unavailable"); }));
+    await expect(failed.events(run.operationId, 2)).rejects.toThrow("loopback unavailable");
+
+    const pending = Promise.withResolvers<RemoteOutcome>();
+    const full = createRemoteDaemon({ driver: { ...driver, async startSession(_run, _emit, beforeLaunch) {
+      beforeLaunch();
+      return { done: pending.promise, async inject() {}, async abort() {}, async toolResult() {} };
+    } }, token, journal: join(directory, "full.db") });
+    try {
+      const capacity = createRemoteClient(endpoint, token, transport((input, init) => full.fetch(new Request(input, init))));
+      for (let index = 0; index < 64; index++) await capacity.start({ ...run, operationId: `pending-${index}` });
+      await expect(capacity.start({ ...run, operationId: "overflow" })).rejects.toMatchObject({ code: "capacity" });
+    } finally { full.close(); pending.resolve(outcome); }
   } finally {
     daemon.close();
     await rm(directory, { recursive: true, force: true });

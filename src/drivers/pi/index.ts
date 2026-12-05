@@ -1,19 +1,21 @@
+import { agentHookContribution } from "@chrona/contracts/steward";
 import { randomUUID } from "node:crypto";
 import { hostname, platform } from "node:os";
 import { createPiSessions } from "./adapter/index";
-import { createPiProvider, readPiTranscript, type PiProviderOptions } from "./adapter/pi-provider";
+import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
 import { piTranscriptPage } from "./adapter/pi-transcript";
+import { findPiSessionFile } from "./adapter/pi-session-resume";
 import { piModelCatalog } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";
 import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
 import { digestOf, ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
 
-async function scanCompleteTranscript(sessionDir: string, seen: Set<string>, cursor?: string, onItem?: (item: Awaited<ReturnType<typeof piTranscriptPage>>["items"][number]) => void) {
+async function scanCompleteTranscript(sessionDir: string, file: string, seen: Set<string>, cursor?: string, onItem?: (item: Awaited<ReturnType<typeof piTranscriptPage>>["items"][number]) => void) {
   let nextCursor = cursor;
   for (;;) {
     let page: Awaited<ReturnType<typeof piTranscriptPage>>;
-    try { page = await piTranscriptPage({ sessionDir, limit: 300, ...(nextCursor ? { cursor: nextCursor } : {}) }); }
+    try { page = await piTranscriptPage({ sessionDir, followFile: file, limit: 300, cursor: nextCursor }); }
     catch (error) {
       if (nextCursor && error && typeof error === "object" && "code" in error && error.code === "cursor_expired") {
         nextCursor = undefined;
@@ -28,7 +30,7 @@ async function scanCompleteTranscript(sessionDir: string, seen: Set<string>, cur
         onItem?.(item);
       }
     }
-    if (!page.nextCursor || page.nextCursor === nextCursor) return nextCursor;
+    if (!page.nextCursor || page.nextCursor === nextCursor) return page.nextCursor ?? undefined;
     nextCursor = page.nextCursor;
   }
 }
@@ -46,7 +48,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
   return {
     async health() {
       return { ...await provider.health(), name: "Pi", supportsRunModel: true, complete: false,
-        hostname: hostname(), platform: platform(), workspaceRoot: workspace };
+        hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
     },
     listModels: cursor => piModelCatalog(options, cursor),
     async recoverStop(id) {
@@ -67,22 +69,25 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const { sessionDir } = context;
         const cwd = run.cwd ?? context.cwd;
         const launcher = localProcessLauncher(receipts, run.operationId);
-        const backend = createPiProvider({ ...options, launch: input => {
+        let sessionId = run.sessionId;
+        const backend = createPiProvider({ ...options, onSessionIdentified: id => { sessionId = id; }, launch: input => {
           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
           beforeLaunch();
           return launcher.launch(input.file, input.args, { cwd: input.cwd, env: input.env, timeoutMs: input.timeoutMs, helperPath: input.helperPath });
         } });
         const seen = new Set<string>();
-        let cursor = await scanCompleteTranscript(sessionDir, seen);
+        const sessionFile = () => sessionId === null ? Promise.resolve(null) : findPiSessionFile({ sessionDir, sessionId, cwd });
+        let file = await sessionFile();
+        let cursor = file ? await scanCompleteTranscript(sessionDir, file, seen) : undefined;
         let partial = "";
         let mirroring: Promise<void> = Promise.resolve();
         function mirror(includeLive = false) {
           mirroring = mirroring.then(async () => {
-            cursor = await scanCompleteTranscript(sessionDir, seen, cursor, item => emit({ kind: "transcript_item", item }));
+            file = await sessionFile();
+            if (file) cursor = await scanCompleteTranscript(sessionDir, file, seen, cursor, item => emit({ kind: "transcript_item", item }));
             let text = "";
             if (includeLive) {
-              const tail = await readPiTranscript({ sessionDir, limit: 1, runId: run.operationId });
-              const last = tail.at(-1);
+              const last = readPiLiveReply({ sessionDir, runId: run.operationId });
               if (last?.kind === "text" && last.partial) text = last.text;
             }
             if (text !== partial) { emit({ kind: "live_partial", text }); partial = text; }
@@ -103,6 +108,16 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
               if (event.type === "message_update" || event.type === "message_end" || event.type === "tool_execution_end" || event.type === "agent_end") await mirror(true);
             },
           },
+          ...(run.beforeAgentStart ? { async beforeAgentStart() {
+            const callId = randomUUID(), reply = Promise.withResolvers<unknown>();
+            pending.set(callId, reply);
+            const timer = setTimeout(() => reply.resolve([]), 1700);
+            try {
+              emit({ kind: "before_agent_start", callId });
+              const output = await reply.promise;
+              return Array.isArray(output) ? output.slice(0, 4).map(value => agentHookContribution.parse(value)) : [];
+            } finally { clearTimeout(timer); pending.delete(callId); }
+          } } : {}),
           async callTool({ name, args, key, timeoutSeconds }) {
             if (!names.has(name)) throw new ProviderError("invalid", "Tool is outside the admitted catalog");
             const callId = randomUUID();
