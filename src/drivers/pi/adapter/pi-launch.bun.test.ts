@@ -22,6 +22,8 @@ spawn(process.execPath, [${JSON.stringify(join(import.meta.dir, "pi-process.fixt
 while(!existsSync(root+'/leaf')) await Bun.sleep(5);
 console.log('1.3.9');
 if(mode==='normal') process.exit(0);
+if(mode==='nonzero') process.exit(7);
+if(mode==='signal') process.kill(process.pid, 'SIGTERM');
 if(mode==='unknown') process.kill(process.ppid, 'SIGKILL');
 setInterval(()=>{},1000);
 `, { mode: 0o755 });
@@ -34,7 +36,7 @@ setInterval(()=>{},1000);
   return { dir, options, pid, cleanup };
 }
 
-for (const mode of ["normal", "hang", "unknown"]) test.skipIf(process.platform !== "linux")(`version probe cleans descendants or fails closed: ${mode}`, async () => {
+for (const mode of ["normal", "nonzero", "signal", "hang", "unknown"]) test.skipIf(process.platform !== "linux")(`version probe cleans descendants or fails closed: ${mode}`, async () => {
   const f = await fixture(mode), started = Date.now();
   try {
     const error = await inspectPiLaunch(piLaunchConfig(f.options));
@@ -45,7 +47,8 @@ for (const mode of ["normal", "hang", "unknown"]) test.skipIf(process.platform !
       expect(Date.now() - started).toBeLessThan(4500);
     }
     if (mode === "unknown") expect(error).toContain("Process stop unknown");
-    // Guardian loss cannot prove descendant death; normal exit and timeout must.
+    if (mode === "nonzero" || mode === "signal") expect(error).toBe("Pi binary unavailable or version probe timed out");
+    // Every confirmed closure must include the descendant, even after an unsuccessful probe.
     if (mode !== "unknown") {
       const leaf = await f.pid("leaf");
       expect(() => process.kill(leaf, 0)).toThrow();

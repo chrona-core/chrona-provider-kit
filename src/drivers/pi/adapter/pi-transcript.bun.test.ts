@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { appendFile, mkdir, mkdtemp, rename, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleEventReplySchema, type ProviderTranscriptItem } from "@chrona/contracts/steward";
+import fc from "fast-check";
 import { piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
 
 const contents = (items: ProviderTranscriptItem[]) => items.map(({ id: _id, ...item }) => item);
@@ -11,6 +13,7 @@ async function pages(sessionDir: string, limit = 300) {
   let cursor: string | undefined, count = 0;
   do {
     const page = await piTranscriptPage({ sessionDir, limit, cursor });
+    expect(page.items.length + page.gaps.length).toBeLessThanOrEqual(limit);
     expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(PI_TRANSCRIPT_MAX_BYTES);
     expect(moduleEventReplySchema.safeParse({ id: "page", result: { result: page } }).success).toBe(true);
     expect(page.nextCursor).not.toBe(cursor);
@@ -20,6 +23,45 @@ async function pages(sessionDir: string, limit = 300) {
   } while (cursor);
   return { items, gaps, count };
 }
+
+test("Pi transcript pages recover every generated block across record and file boundaries", async () => {
+  const text = fc.stringOf(fc.constantFrom("x", "界", "é", "😀", '"', "\\", "\n"), { maxLength: 18 });
+  const record = fc.array(text, { minLength: 1, maxLength: 4 });
+  const file = fc.array(record, { minLength: 1, maxLength: 5 });
+  await fc.assert(fc.asyncProperty(fc.array(file, { minLength: 1, maxLength: 3 }), fc.integer({ min: 1, max: 5 }), async (files, limit) => {
+    const sessionDir = await mkdtemp(join(tmpdir(), "chrona-pi-pagination-"));
+    try {
+      const expected: ProviderTranscriptItem[] = [];
+      for (const [fileIndex, records] of files.entries()) {
+        const name = `${fileIndex}.jsonl`;
+        let source = JSON.stringify({ type: "message", message: { role: "user", content: "ignored" } }) + "\n";
+        for (const record of records) {
+          const offset = Buffer.byteLength(source);
+          const blocks = record.map((text, index) => {
+            const visible = `begin ${text} end`;
+            expected.push({ kind: "text", at: "2026-11-07T12:00:00Z", id: `${name}:${offset}:${index}`, text: visible });
+            return { type: "text", text: visible };
+          });
+          source += assistant([{ type: "thinking", thinking: "ignored" }, ...blocks]);
+        }
+        await writeFile(join(sessionDir, name), source);
+      }
+      const { items, gaps } = await pages(sessionDir, limit);
+      expect(items).toEqual(expected);
+      expect(gaps).toEqual([]);
+    } finally { await rm(sessionDir, { recursive: true, force: true }); }
+  }), { numRuns: 40 });
+});
+
+test("an empty Pi history has no items, gaps or continuation cursor", async () => {
+  const sessionDir = await mkdtemp(join(tmpdir(), "chrona-pi-empty-history-"));
+  try {
+    await writeFile(join(sessionDir, "ignored.txt"), assistant("not a session"));
+    expect(await piTranscript({ sessionDir, limit: 1 })).toEqual([]);
+    expect(await piTranscriptPage({ sessionDir, limit: 1 })).toEqual({ items: [], gaps: [], nextCursor: null });
+    expect(await piTranscriptPage({ sessionDir, limit: 1, followFile: "absent.jsonl" })).toEqual({ items: [], gaps: [], nextCursor: null });
+  } finally { await rm(sessionDir, { recursive: true, force: true }); }
+});
 
 test("Pi normalizes session history, excludes user prompts/thinking, reports malformed lines and bounds item count", async () => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-transcript-test-");

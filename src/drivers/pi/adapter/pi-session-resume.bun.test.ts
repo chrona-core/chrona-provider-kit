@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validatePiSessionResume } from "./pi-session-resume";
+import { findPiSessionFile, validatePiSessionResume } from "./pi-session-resume";
 
 async function fixture() {
   const cwd = await mkdtemp(join(tmpdir(), "chrona-pi-resume-"));
@@ -43,6 +43,36 @@ describe("Pi execution resume context", () => {
       await writeFile(f.file, JSON.stringify({ ...f.header, cwd: join(f.input.cwd, "child", "..") }) + suffix);
       expect(await validatePiSessionResume(f.input)).toBeNull();
     }
+  });
+  test("locates only the main log for the authorized session and working directory", async () => {
+    const f = await fixture();
+    const nested = join(f.input.sessionDir, "subagents");
+    try {
+      await mkdir(nested);
+      await writeFile(join(nested, "child.jsonl"), JSON.stringify(f.header) + "\n");
+      await writeFile(f.file, JSON.stringify({ ...f.header, cwd: join(f.input.cwd, "another-project") }) + "\n");
+      expect(await findPiSessionFile(f.input)).toBeNull();
+      expect(await validatePiSessionResume(f.input)).toBe("Pi resume context cwd does not match the authorized working directory");
+      const selected = "actual-main.jsonl";
+      await writeFile(join(f.input.sessionDir, selected), JSON.stringify(f.header) + "\n");
+      expect(await findPiSessionFile(f.input)).toBe(selected);
+      expect(await validatePiSessionResume(f.input)).toBeNull();
+      expect(await findPiSessionFile({ ...f.input, sessionId: "another-session" })).toBeNull();
+    } finally { await rm(f.input.cwd, { recursive: true, force: true }); }
+  });
+  test("finds the last newline within the header byte limit", async () => {
+    const f = await fixture();
+    try {
+      const byteLimit = 1024 * 1024;
+      const prefix = JSON.stringify({ ...f.header, padding: "界" }).slice(0, -2);
+      const suffix = '"}\n';
+      const padding = "x".repeat(byteLimit - Buffer.byteLength(prefix + suffix));
+      await writeFile(f.file, prefix + padding + suffix);
+      expect(await findPiSessionFile(f.input)).toBe("2026-11-08_saved-provider-id.jsonl");
+      await writeFile(f.file, prefix + padding + "x" + suffix);
+      expect(await findPiSessionFile(f.input)).toBeNull();
+      expect(await validatePiSessionResume(f.input)).toBe("Pi resume context is missing or invalid for the requested session ID");
+    } finally { await rm(f.input.cwd, { recursive: true, force: true }); }
   });
   test("preserves UTF-8 split across a read boundary", async () => {
     const f = await fixture();

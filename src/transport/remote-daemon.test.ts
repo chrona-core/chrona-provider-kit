@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { createRemoteDaemon, digestOf, eventFrame, openTranscriptStore, providerManifest, type AgentDriver, type RemoteOutcome } from "../index";
+import { createRemoteClient, createRemoteDaemon, digestOf, eventFrame, openTranscriptStore, providerManifest, type AgentDriver, type RemoteOutcome } from "../index";
 
 const token = "synthetic-daemon-secret-ff6839";
 const run = { operationId: "run-a", contextKey: "a".repeat(64), deadline: null, sessionId: null, prompt: "hello", systemPrompt: "", tools: [] };
@@ -149,6 +149,68 @@ test("long-polled events wake immediately when a new frame arrives", async () =>
     await new Promise<void>(resolve => setImmediate(resolve));
   } finally {
     daemon.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a remote hook reply reaches the admitted operation and its event stream resumes after a daemon restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "chrona-kit-sse-"));
+  const journal = join(directory, "operations.db");
+  const done = Promise.withResolvers<RemoteOutcome>();
+  const replies: unknown[] = [];
+  const outcome: RemoteOutcome = { outcome: "finished", sessionId: "saved-session", error: null };
+  let launches = 0;
+  const driver: AgentDriver = {
+    async health() { throw new Error("Unexpected health request"); },
+    async listModels() { return []; },
+    async startSession(input, emit, beforeLaunch) {
+      beforeLaunch();
+      launches++;
+      expect(input.beforeAgentStart).toBe(true);
+      emit({ kind: "before_agent_start", callId: "hook" });
+      return { done: done.promise, async inject() {}, async abort() {}, async toolResult(callId, result) {
+        replies.push({ callId, result });
+        for (let i = 1; i <= 32; i++) emit({ kind: "transcript_item", item: { kind: "text", at: "now", text: `reply ${i}\n界` } });
+        done.resolve(outcome);
+      } };
+    },
+  };
+  const open = () => {
+    const daemon = createRemoteDaemon({ driver, token, journal });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: daemon.fetch });
+    const client = createRemoteClient(`http://127.0.0.1:${server.port}`, token);
+    return { client, async close() { await server.stop(true); daemon.close(); } };
+  };
+  const input = { ...run, beforeAgentStart: true as const };
+  let node: ReturnType<typeof open> | undefined;
+  try {
+    node = open();
+    const { client } = node;
+    expect(await client.start(input)).toEqual({ operationId: run.operationId });
+    const hook = { seq: 1, event: { kind: "before_agent_start", callId: "hook" } } as const;
+    expect(await client.events(run.operationId, 0)).toEqual([hook]);
+    const result = { output: [{ system: "Local hook contribution" }] };
+    await expect(client.toolResult("other-operation", { callId: "hook", result })).rejects.toMatchObject({ code: "not_found" });
+    expect(replies).toEqual([]);
+    expect(await client.toolResult(run.operationId, { callId: "hook", result })).toEqual({ accepted: true });
+    expect(replies).toEqual([{ callId: "hook", result }]);
+    expect((await client.events(run.operationId, 33, { waitMs: 1000 })).map(frame => frame.event)).toEqual([{ kind: "settled", outcome }]);
+    const first = await client.events(run.operationId, 0);
+    expect(first).toHaveLength(32);
+    expect(first[0]).toEqual(hook);
+    await node.close(); node = undefined;
+    node = open();
+    expect(await node.client.start(input)).toEqual({ operationId: run.operationId });
+    expect(launches).toBe(1);
+    const rest = await node.client.events(run.operationId, first.at(-1)!.seq);
+    expect(rest).toEqual([
+      { seq: 33, event: { kind: "transcript_item", item: { kind: "text", at: "now", text: "reply 32\n界" } } },
+      { seq: 34, event: { kind: "settled", outcome } },
+    ]);
+    expect(await node.client.events(run.operationId, 34)).toEqual([]);
+    expect(await node.client.status(run.operationId)).toEqual({ operationId: run.operationId, outcome, failure: false });
+  } finally {
+    await node?.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

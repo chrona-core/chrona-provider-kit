@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createDirectoryBrowser } from "./directories";
-import { fileReadArgs, readBoundedFile } from "./files";
+import { fileReadArgs, readBoundedFile, MAX_FILE_CHUNK_BYTES } from "./files";
 
 test("bounded preview reads text and images inside the configured directory", async () => {
   const parent = await mkdtemp(join(tmpdir(), "chrona-preview-"));
@@ -35,4 +35,42 @@ test("bounded preview reads text and images inside the configured directory", as
     await expect(read({ path: "." })).rejects.toMatchObject({ code: "invalid" });
     await expect(read({ path: "missing" })).rejects.toMatchObject({ code: "not_found" });
   } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+test("bounded files cap source and escaped JSON bytes, and distinguish binary, empty and EOF", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "chrona-file-bytes-"));
+  try {
+    const browser = await createDirectoryBrowser(directory, [directory]);
+    const read = (args: Parameters<typeof fileReadArgs.parse>[0]) => readBoundedFile(browser, fileReadArgs.parse(args));
+    expect(fileReadArgs.safeParse({ path: "note", maxBytes: MAX_FILE_CHUNK_BYTES + 1 }).success).toBe(false);
+    const text = '"'.repeat(MAX_FILE_CHUNK_BYTES) + "界";
+    await writeFile(join(directory, "note"), text);
+    let offset: number | null = 0;
+    let joined = "";
+    let revision: string | undefined;
+    for (let page = 0; offset !== null && page < 10; page++) {
+      const chunk = await read({ path: "note", offset, revision, maxBytes: MAX_FILE_CHUNK_BYTES });
+      expect(chunk.bytesRead).toBeGreaterThan(0);
+      expect(chunk.bytesRead).toBeLessThanOrEqual(MAX_FILE_CHUNK_BYTES);
+      expect(Buffer.byteLength(JSON.stringify(chunk.chunk))).toBeLessThanOrEqual(48_000);
+      expect(Buffer.byteLength(chunk.chunk!)).toBe(chunk.bytesRead);
+      if (chunk.nextOffset !== null) expect(chunk.nextOffset).toBe(offset + chunk.bytesRead);
+      joined += chunk.chunk;
+      offset = chunk.nextOffset;
+      revision = chunk.revision;
+    }
+    expect(offset).toBeNull();
+    expect(joined).toBe(text);
+    const size = Buffer.byteLength(text);
+    await expect(read({ path: "note", offset: size - 3, maxBytes: 1 })).rejects.toMatchObject({ code: "invalid" });
+    await expect(read({ path: "note", offset: size + 1 })).rejects.toMatchObject({ code: "invalid" });
+    expect(await read({ path: "note", offset: size, revision })).toMatchObject({ kind: "text", bytesRead: 0, chunk: "", nextOffset: null, eof: true });
+    await writeFile(join(directory, "empty"), "");
+    await writeFile(join(directory, "binary"), Buffer.from([0, 1, 2]));
+    for (const kind of ["empty", "binary"] as const) {
+      const result = await read({ path: kind });
+      expect(result).toMatchObject({ kind, encoding: "none", bytesRead: 0, nextOffset: null, eof: true });
+      expect(result).not.toHaveProperty("chunk");
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

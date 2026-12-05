@@ -39,6 +39,27 @@ test("proxy exposes the full group, schema lookups and ranked keyword matches", 
   expect(results[0]).toEqual({ name: list.name, summary: "List conversations.", required: [] });
 });
 
+test("hyphenated groups and dotted names resolve to the same admitted tool", async () => {
+  const tool = { ...read, name: "m_memory_local_transcript_page", namespace: { name: "module_memory_local", description: "Session history" } };
+  const requests: unknown[] = [];
+  const { metaTools } = createMetaToolProxy([tool, direct], async request => { requests.push(request); return null; });
+  const catalog = metaTools.find(tool => tool.name === "chrona_tools")!;
+  const call = metaTools.find(tool => tool.name === "chrona_call")!;
+  for (const group of ["module_memory_local", "memory_local", "MEMORY-LOCAL"]) {
+    expect(await catalog.execute("browse", { group })).toEqual([{ name: tool.name, summary: "Read a conversation.", required: ["id"] }]);
+  }
+  const alias = "memory-local.transcript-page";
+  expect(await catalog.execute("describe", { describe: [alias, direct.name, "transcript_page"] })).toEqual([
+    { name: tool.name, description: tool.description, parameters: tool.parameters },
+  ]);
+  expect(await catalog.execute("browse", { group: "mind" })).toEqual([]);
+  expect(await catalog.execute("search", { query: "unrelated" })).toEqual([]);
+  expect(await call.execute("replay-key", { name: alias, args: { id: "history" } })).toBeNull();
+  expect(requests).toEqual([{ name: tool.name, key: "replay-key", args: { id: "history" } }]);
+  expect(namespaceAliases("plain", "m_plain_page")).toEqual({ aliases: [], shortName: "page" });
+  expect(namespaceAliases("memory_local")).toEqual({ aliases: ["memory-local"], shortName: undefined });
+});
+
 test("proxy forwards the call key and timeout only for authorized deferred tools", async () => {
   const requests: unknown[] = [];
   const invoke = async (request: unknown) => { requests.push(request); return { ok: true }; };
