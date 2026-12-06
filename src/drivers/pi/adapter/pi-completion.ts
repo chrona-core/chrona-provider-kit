@@ -15,11 +15,11 @@ const timedOut = (state: CompletionState) => state.expired;
 const childOf = (state: CompletionState) => state.child;
 
 // Each entry verified against that @earendil-works/pi-coding-agent CLI and its
-// bundled provider source (1.5.2, 2026-11-14: real run, hook fired and wrote the
-// cap; a proxy that ignores the cap is still refused by validMessage). There is
+// bundled provider source. Real 1.5.2 and 1.8.0 runs wrote the marker and sent
+// the cap. validMessage rejects reported output over the requested cap. There is
 // no CLI max-token flag. Explicit -e still loads with --no-extensions; extension
 // load errors abort print mode. Add a version only after the same check.
-const TOKEN_LIMIT_PI_VERSIONS = ["1.5.0", "1.5.2"];
+const TOKEN_LIMIT_PI_VERSIONS = ["1.5.0", "1.5.2", "1.8.0"];
 
 /** Completion needs a version whose actual provider request cap has been verified. */
 export function piCompletionVersionError(version: string): string | null {
@@ -54,7 +54,7 @@ export default function (pi) {
           break;
         case "openai-responses": field = "max_output_tokens"; break;
         case "google-generative-ai": target = payload.config; field = "maxOutputTokens"; break;
-        // In particular, Pi's Codex request builder has no output-token cap.
+        // Other request builders have no verified completion cap here.
         default: return refuse();
       }
       // Require Pi's provider to have emitted its supported native cap. Some

@@ -155,7 +155,7 @@ test("unverified version fails with a logged reason", async () => {
     expect(log).toHaveBeenCalledTimes(1);
     const entry = JSON.parse(String(log.mock.calls[0]![0]));
     expect(entry).toMatchObject({ component: "pi-completion", event: "completion_failed" });
-    expect(entry.error).toContain("requires CHRONA_STEWARD_PI_VERSION in 1.5.0, 1.5.2");
+    expect(entry.error).toContain("requires CHRONA_STEWARD_PI_VERSION in 1.5.0, 1.5.2, 1.8.0");
     expect(entry.error).toContain("configured 0.85.0");
   } finally { log.mockRestore(); }
 });
@@ -163,8 +163,8 @@ test("piCompletionUnavailable accepts a valid 1.5.0 launch config", async () => 
   const f = await fixture();
   expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toBeNull();
 });
-test("piCompletionUnavailable accepts a verified 1.5.2 launch config", async () => {
-  const f = await fixture("ok", { version: "1.5.2", pin: "1.5.2" });
+test.each(["1.5.2", "1.8.0"])("piCompletionUnavailable accepts verified Pi %s", async version => {
+  const f = await fixture("ok", { version, pin: version });
   expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toBeNull();
 });
 test("piCompletionUnavailable explains an unsupported completion version", async () => {
