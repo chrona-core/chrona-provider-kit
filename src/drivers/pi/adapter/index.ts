@@ -8,4 +8,4 @@ export type { PiProviderOptions } from "./pi-launch";
 export { launchPiProcess } from "./pi-process";
 export type { PiProcess, PiProcessInput } from "./pi-process";
 
-export { piModelCatalog } from "./pi-model-catalog";
+export { piModelCatalog, piModelCatalogPage, readPiModelCatalog } from "./pi-model-catalog";
