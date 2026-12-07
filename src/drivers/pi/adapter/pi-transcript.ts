@@ -1,7 +1,7 @@
 import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { ProviderTranscriptItem } from "@chrona/contracts/steward";
+import { runtimeBatchDetailsSchema, type ProviderTranscriptItem } from "@chrona/contracts/steward";
 import { transcriptRedactor } from "./transcript-redaction";
 
 /** Leave room below the ordinary 256 KiB module result bound, including cursors and gaps. */
@@ -40,20 +40,42 @@ async function filesIn(sessionDir: string, followFile?: string) {
 }
 
 type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
-type Entry = { type?: string; timestamp?: string; message?: { role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean } };
-function items(entry: Entry): ProviderTranscriptItem[] {
+type Entry = { type?: string; timestamp?: string; message?: { role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
+type Redact = ReturnType<typeof transcriptRedactor>;
+
+// Pi persists plugin-private arguments and child details. Only project fields the transcript uses.
+const piBatchDetailsSchema = runtimeBatchDetailsSchema.strip().extend({
+  items: runtimeBatchDetailsSchema.shape.items.element.strip().array().min(1).max(32),
+});
+function projectBatchDetails(result: Extract<ProviderTranscriptItem, { kind: "result" }>, details: unknown, redact: Redact) {
+  const parsed = piBatchDetailsSchema.safeParse(details);
+  if (!parsed.success) return undefined;
+  const batch = parsed.data;
+  const failed = batch.items.filter(item => item.isError).length;
+  if (batch.total !== batch.items.length || batch.failed !== failed || batch.succeeded !== batch.total - failed ||
+    result.error !== (failed > 0) || batch.items.some((item, index) => item.index !== index)) return undefined;
+  const projection = { ...batch, items: batch.items.map(item => ({ ...item, resultText: redact(item.resultText, Number.MAX_SAFE_INTEGER) })) };
+  // Leave room for source IDs, cursor metadata and later masking. Keep the original text even if the projection is too large.
+  if (projection.items.some(item => item.resultText.length > 50 * 1024) ||
+    Buffer.byteLength(JSON.stringify({ ...result, batchDetails: projection })) > 128 * 1024) return undefined;
+  return projection;
+}
+
+function items(entry: Entry, messageId: string, redact: Redact): ProviderTranscriptItem[] {
   const message = entry.message, at = entry.timestamp ?? "";
   if (entry.type !== "message" || !message) return [];
   const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content.filter((block): block is Block => block !== null && typeof block === "object") : [];
   if (message.role === "assistant") return blocks.flatMap<ProviderTranscriptItem>(block => {
-    if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text.trim() }];
-    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name, args: JSON.stringify(block.arguments ?? {}), ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
+    if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text.trim(), messageId }];
+    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name, args: JSON.stringify(block.arguments ?? {}), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
     return [];
   });
   if (message.role !== "toolResult") return [];
-  return [{ at, kind: "result", tool: message.toolName ?? "", text: blocks.filter(block => block.type === "text").map(block => block.text ?? "").join("\n"), error: message.isError === true, ...(typeof message.toolCallId === "string" && message.toolCallId ? { callId: message.toolCallId } : {}) }];
+  const result: Extract<ProviderTranscriptItem, { kind: "result" }> = { at, kind: "result", tool: message.toolName ?? "", text: blocks.filter(block => block.type === "text").map(block => block.text ?? "").join("\n"), error: message.isError === true, ...(typeof message.toolCallId === "string" && message.toolCallId ? { callId: message.toolCallId } : {}) };
+  const batchDetails = result.tool === "tool_batch" ? projectBatchDetails(result, message.details, redact) : undefined;
+  return [batchDetails ? { ...result, batchDetails } : result];
 }
-function parse(line: Buffer, file: string, offset: number): ProviderTranscriptItem[] | null {
+function parse(line: Buffer, file: string, offset: number, redact: Redact): ProviderTranscriptItem[] | null {
   let entry: Entry | null;
   try { entry = JSON.parse(line.toString("utf8")) as Entry | null; }
   catch (error) {
@@ -61,7 +83,8 @@ function parse(line: Buffer, file: string, offset: number): ProviderTranscriptIt
       error: error instanceof SyntaxError ? "Invalid JSON record" : String(error) }));
     return null;
   }
-  return entry && typeof entry === "object" ? items(entry).map((item, block) => ({ ...item, id: `${file}:${offset}:${block}` })) : [];
+  const recordId = `${file}:${offset}`;
+  return entry && typeof entry === "object" ? items(entry, recordId, redact).map((item, block) => ({ ...item, id: `${recordId}:${block}` })) : [];
 }
 
 
@@ -104,7 +127,7 @@ function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: str
       skipping = skip; offset = end; blockIndex = 0;
       continue;
     }
-    const normalized = parse(data.subarray(offset, end), file, state.offset + offset);
+    const normalized = parse(data.subarray(offset, end), file, state.offset + offset, redact);
     if (normalized === null) {
       if (!add({ file, offset: state.offset + offset, bytes: end - offset, reason: "malformed_record" }, continuation(end, 0, false), true)) break;
       offset = end; blockIndex = 0;
@@ -230,11 +253,12 @@ async function recentSource(sessionDir: string) {
 export async function piTranscript({ sessionDir, limit }: { sessionDir: string; limit: number }): Promise<ProviderTranscriptItem[]> {
   validateLimit(limit);
   const tail = transcriptTail(limit), source = await recentSource(sessionDir);
+  const redact = transcriptRedactor();
   for (const chunk of source.chunks) {
     const { data, file } = chunk;
     for (let offset = 0; offset < data.length;) {
       const newline = data.indexOf(10, offset), end = newline < 0 ? data.length : newline + 1;
-      const parsed = parse(data.subarray(offset, end), file, chunk.offset + offset);
+      const parsed = parse(data.subarray(offset, end), file, chunk.offset + offset, redact);
       tail.append(parsed ?? [{ id: `${file}:${chunk.offset + offset}:gap`, at: "", kind: "text", text: "[Pi transcript gap] malformed_record" }]);
       offset = end;
     }

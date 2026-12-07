@@ -6,7 +6,11 @@ import { moduleEventReplySchema, type ProviderTranscriptItem } from "@chrona/con
 import fc from "fast-check";
 import { piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
 
-const contents = (items: ProviderTranscriptItem[]) => items.map(({ id: _id, ...item }) => item);
+const contents = (items: ProviderTranscriptItem[]) => items.map(({ id: _id, ...item }) => {
+  if (item.kind === "result") return item;
+  const { messageId: _messageId, ...content } = item;
+  return content;
+});
 const assistant = (content: unknown) => JSON.stringify({ type: "message", timestamp: "2026-11-07T12:00:00Z", message: { role: "assistant", content } }) + "\n";
 async function pages(sessionDir: string, limit = 300) {
   const items: ProviderTranscriptItem[] = [], gaps: PiTranscriptGap[] = [];
@@ -24,7 +28,7 @@ async function pages(sessionDir: string, limit = 300) {
   return { items, gaps, count };
 }
 
-test("Pi transcript pages recover every generated block across record and file boundaries", async () => {
+test("[PKIT-023] Pi transcript pages recover every generated block across record and file boundaries", async () => {
   const text = fc.stringOf(fc.constantFrom("x", "界", "é", "😀", '"', "\\", "\n"), { maxLength: 18 });
   const record = fc.array(text, { minLength: 1, maxLength: 4 });
   const file = fc.array(record, { minLength: 1, maxLength: 5 });
@@ -36,10 +40,10 @@ test("Pi transcript pages recover every generated block across record and file b
         const name = `${fileIndex}.jsonl`;
         let source = JSON.stringify({ type: "message", message: { role: "user", content: "ignored" } }) + "\n";
         for (const record of records) {
-          const offset = Buffer.byteLength(source);
+          const messageId = `${name}:${Buffer.byteLength(source)}`;
           const blocks = record.map((text, index) => {
             const visible = `begin ${text} end`;
-            expected.push({ kind: "text", at: "2026-11-07T12:00:00Z", id: `${name}:${offset}:${index}`, text: visible });
+            expected.push({ kind: "text", at: "2026-11-07T12:00:00Z", id: `${messageId}:${index}`, messageId, text: visible });
             return { type: "text", text: visible };
           });
           source += assistant([{ type: "thinking", thinking: "ignored" }, ...blocks]);
@@ -255,15 +259,51 @@ test("Pi legacy source suffix preserves a complete record exactly at its read bo
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 
-test("Pi record IDs agree across tails and pages; malformed records expose exact gaps", async () => {
+test("[PKIT-023] same-timestamp Pi outputs have stable message IDs even when a page splits an output", async () => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-identities-");
   try {
-    const record = assistant([{ type: "toolCall", name: "bash", arguments: {} }, { type: "toolCall", name: "bash", arguments: {} }]);
-    await writeFile(join(sessionDir, "a.jsonl"), record + "broken\n" + record);
+    const first = assistant([{ type: "text", text: "检查" }, { type: "toolCall", id: "call-1", name: "bash", arguments: {} }, { type: "text", text: "after call" }]);
+    const second = assistant("another output");
+    const result = JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call-1", toolName: "bash", content: "ok" } }) + "\n";
+    const file = "a.jsonl", secondOffset = Buffer.byteLength(first), gapOffset = Buffer.byteLength(first + second);
+    await writeFile(join(sessionDir, file), first + second + "broken\n" + result);
     const page = await pages(sessionDir, 1), tail = await piTranscript({ sessionDir, limit: 20 });
-    expect(page.items).toHaveLength(4);
-    expect(new Set(page.items.map(item => item.id)).size).toBe(4);
-    expect(tail.filter(item => !item.id?.endsWith(':gap'))).toEqual(page.items);
-    expect(page.gaps).toEqual([{ file: "a.jsonl", offset: Buffer.byteLength(record), bytes: 7, reason: "malformed_record" }]);
+    expect(page.items).toMatchObject([
+      { id: `${file}:0:0`, kind: "text", messageId: `${file}:0` },
+      { id: `${file}:0:1`, kind: "tool", messageId: `${file}:0`, callId: "call-1" },
+      { id: `${file}:0:2`, kind: "text", messageId: `${file}:0` },
+      { id: `${file}:${secondOffset}:0`, kind: "text", messageId: `${file}:${secondOffset}` },
+      { id: `${file}:${gapOffset + 7}:0`, kind: "result", callId: "call-1" },
+    ]);
+    expect(page.items[4]).not.toHaveProperty("messageId");
+    expect(tail.filter(item => !item.id?.endsWith(":gap"))).toEqual(page.items);
+    expect(page.gaps).toEqual([{ file, offset: gapOffset, bytes: 7, reason: "malformed_record" }]);
+  } finally { await rm(sessionDir, { recursive: true, force: true }); }
+});
+
+test("[PKIT-023] Pi projects redacted batch details for ambiguous result text and keeps text on fallback", async () => {
+  const sessionDir = await mkdtemp("/tmp/chrona-pi-batch-");
+  const token = `xoxb-${"X".repeat(40)}`;
+  const childText = "first child\n\n## 2. grep\nStatus: completed\nheading inside the output";
+  const child = { index: 0, toolName: "read" as const, resultText: `${childText} ${token}`, isError: false, truncated: false };
+  const second = { index: 1, toolName: "grep" as const, resultText: "failed output", isError: true, truncated: true };
+  const batch = { items: [{ ...child, args: { path: "private-args" }, details: { hidden: "private-detail" } }, second], total: 2, succeeded: 1, failed: 1 };
+  const text = `batch_succeeded=1 batch_total=2\nBatch: 1/2 succeeded\n\n## 1. read\nStatus: completed\n${childText}\n\n## 2. grep\nStatus: failed\nfailed output`;
+  const result = (toolName: string, details: unknown, content = text) => JSON.stringify({ type: "message", message: { role: "toolResult", toolName, content, details, isError: true } }) + "\n";
+  try {
+    const largeText = "字".repeat(45_000);
+    const oversized = { ...batch, items: [batch.items[0], { ...second, resultText: largeText }] };
+    await writeFile(join(sessionDir, "batch.jsonl"), result("tool_batch", batch) + result("tool_batch", { ...batch, succeeded: 2 }) +
+      result("other_tool", batch) + result("tool_batch", oversized, largeText));
+    const page = await pages(sessionDir), tail = await piTranscript({ sessionDir, limit: 20 });
+    expect(page.gaps).toEqual([]);
+    expect(page.items[0]).toMatchObject({ kind: "result", tool: "tool_batch", text, error: true });
+    const expected = { ...batch, items: [{ ...child, resultText: `${childText} [redacted]` }, second] };
+    expect(page.items[0]?.kind === "result" && page.items[0].batchDetails).toEqual(expected);
+    expect(page.items[1]).toMatchObject({ kind: "result", text });
+    expect(page.items[2]).toMatchObject({ kind: "result", text });
+    expect(page.items[3]).toMatchObject({ kind: "result", text: largeText });
+    for (const item of page.items.slice(1)) expect(item).not.toHaveProperty("batchDetails");
+    expect(tail).toEqual(page.items);
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
