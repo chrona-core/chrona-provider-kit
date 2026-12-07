@@ -11,6 +11,8 @@ const json = z.json();
 export type Json = z.infer<typeof json>;
 
 export interface AgentSession {
+  /** The canonical directory actually used, including the implicit context directory. */
+  cwd?: string;
   done: Promise<RemoteOutcome>;
   inject(message: string): Promise<void>;
   abort(): Promise<void>;
@@ -21,7 +23,9 @@ export interface ProviderDriver {
   health(): Promise<RemoteHealth>;
   listModels(cursor?: string): Promise<Json>;
   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
-  startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: () => void): Promise<AgentSession>;
+  restrictedConversationVersion?(fresh?: boolean): Promise<string | null>;
+  startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: () => void,
+    restriction?: { piVersion: string }): Promise<AgentSession>;
 }
 
 export type AgentDriver = ProviderDriver;

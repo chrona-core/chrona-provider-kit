@@ -119,6 +119,7 @@ class PiRun {
   constructor(private input: ProviderRunInput, private idleMs?: number, private nativeTimeoutMs = 30_000, private sessions?: Sessions) {
     this.sessionId = input.sessionId;
     this.resumeSessionId = input.sessionId;
+    if (input.providerOptions?.chronaRestrictedDelegation === true) this.reusable = false;
   }
   /** Idle cancellation is opt-in; silent model turns have no implicit Run time limit. */
   private touch(event?: RecordValue) {
@@ -465,14 +466,15 @@ class PiRun {
       }
       const staticError = configurationError(config);
       if (staticError) { this.stop("unavailable", staticError); return; }
-      const browser = config.browserExtension ? config.options.browsers?.ensure() ?? null : null;
+      const restricted = this.input.providerOptions?.chronaRestrictedDelegation === true;
+      const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
       const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
         config.options.executionMode, browser, resolve(this.input.cwd), args, this.input.resources, this.input.content ?? [], Boolean(this.input.beforeAgentStart), this.toolDefinitions()]);
       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
       const warm = this.resumeSessionId && this.sessions?.get(this.resumeSessionId);
       if (warm && this.sessions) {
-        if (warm.key === key && (!warm.tools || warm.tools.connected())) {
+        if (!restricted && warm.key === key && (!warm.tools || warm.tools.connected())) {
           this.sessions.delete(this.resumeSessionId!);
           this.attach(warm);
           this.touch();
@@ -487,7 +489,7 @@ class PiRun {
       if (this.inactive()) return;
       if (invalid) { this.stop("unavailable", invalid); return; }
       if (profileOverlaps(config.agentDir, resolve(this.input.cwd))) { this.stop("unavailable", "Pi profile must be separate from the working directory"); return; }
-      if (this.input.resources === "configured" || this.input.content?.length) prepareContent(this.input);
+      if (!restricted && (this.input.resources === "configured" || this.input.content?.length)) prepareContent(this.input);
       let session: Session | undefined;
       if (this.input.tools?.length || this.input.beforeAgentStart) await this.openToolChannel(config, raw => session?.owner?.receiveTool(raw));
       if (this.inactive()) return;
@@ -508,6 +510,9 @@ class PiRun {
   private toolDefinitions() {
     return this.input.tools?.map(({ reference: _reference, ...definition }) => definition) ?? [];
   }
+  private deferredTools(config: PiLaunchConfig) {
+    return config.version !== "0.85.0" && this.input.providerOptions?.chronaRestrictedDelegation !== true;
+  }
   private async openToolChannel(config: PiLaunchConfig, onMessage: (raw: unknown) => void) {
     const { tools = [], callTool } = this.input;
     if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("Pi Run tool names collide");
@@ -515,7 +520,7 @@ class PiRun {
     const channel = await createLoopbackChannel({ onMessage });
     if (this.inactive()) { await channel.close(); return; }
     this.toolChannel = channel;
-    if (!this.sessions) void channel.ready.then(() => channel.send({ deferred: config.version !== "0.85.0", tools: this.toolDefinitions() })).catch(error => {
+    if (!this.sessions) void channel.ready.then(() => channel.send({ deferred: this.deferredTools(config), tools: this.toolDefinitions() })).catch(error => {
       if (!this.inactive()) this.stop("failed", error instanceof Error ? error.message : "Pi tool channel closed");
     });
   }
@@ -525,7 +530,7 @@ class PiRun {
     const ack = this.toolBinding = Promise.withResolvers<void>();
     try {
       await bounded(channel.ready, 5000);
-      channel.send({ binding, ...(config ? { deferred: config.version !== "0.85.0", tools: this.toolDefinitions() } : {}) });
+      channel.send({ binding, ...(config ? { deferred: this.deferredTools(config), tools: this.toolDefinitions() } : {}) });
       await bounded(ack.promise, 1000);
     } finally { this.toolBinding = undefined; }
   }

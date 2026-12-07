@@ -3,7 +3,7 @@ import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";
 import type { PreviewRequest } from "./preview-bridge";
-import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, type remoteRun, type toolResultInput } from "./remote-protocol";
+import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type remoteRun, type toolResultInput } from "./remote-protocol";
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
   async function request(path: string, payload?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) {
@@ -55,6 +55,15 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     async start(run: z.infer<typeof remoteRun>) {
       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
     },
+    async restrictedConversation(id: string) {
+      return restrictedConversation.parse(await (await request(`operations/${id}/restricted-conversation`)).json());
+    },
+    async startRestricted(input: z.infer<typeof restrictedRun>, restriction: z.infer<typeof restrictedConversation> & { parentOperationId: string }) {
+      const run = restrictedRun.parse(input);
+      const payload = { run, restriction };
+      const reply = await request("operations/start-restricted", { ...payload, digest: digestOf(payload) });
+      return z.strictObject({ operationId: z.literal(run.operationId) }).parse(await reply.json());
+    },
     async events(id: string, after: number, options?: { waitMs?: number; signal?: AbortSignal }) {
       const waitMs = options?.waitMs ?? 0;
       const query = waitMs > 0 ? `afterSeq=${after}&waitMs=${waitMs}` : `afterSeq=${after}`;
@@ -69,7 +78,10 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       });
     },
     async status(id: string) { return remoteStatus.parse(await (await request(`operations/${id}/status`)).json()); },
-    async abort(id: string) { return z.object({ requested: z.literal(true) }).parse(await (await request(`operations/${id}/abort`, {})).json()); },
+    async abort(id: string, restricted = false) {
+      const action = restricted ? "abort-restricted" : "abort";
+      return z.object({ requested: z.literal(true) }).parse(await (await request(`operations/${id}/${action}`, {})).json());
+    },
     async release(id: string) { return z.object({ released: z.literal(true) }).parse(await (await request(`operations/${id}/release`, {})).json()); },
     async inject(id: string, message: string) { return z.object({ accepted: z.literal(true) }).parse(await (await request(`operations/${id}/inject`, { message })).json()); },
     async toolResult(id: string, result: z.infer<typeof toolResultInput>) {

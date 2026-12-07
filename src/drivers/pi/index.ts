@@ -7,6 +7,8 @@ import { piTranscriptPage } from "./adapter/pi-transcript";
 import { findPiSessionFile } from "./adapter/pi-session-resume";
 import { piModelCatalog } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";
+import { inspectPiLaunch, piLaunchConfig } from "./adapter/pi-launch";
+import { modernPi } from "./adapter/pi-resources";
 import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
 import { digestOf, ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
@@ -44,11 +46,15 @@ export function createPiDriver(remote?: RemotePi) {
 
 function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
   const provider = createPiProvider(options);
+  const config = piLaunchConfig(options);
   const contexts = new Set<string>();
   return {
     async health() {
       return { ...await provider.health(), name: "Pi", supportsRunModel: true, complete: false,
         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
+    },
+    async restrictedConversationVersion(fresh = false) {
+      return modernPi(config.version) && await inspectPiLaunch(config, !fresh) === null ? config.version : null;
     },
     listModels: cursor => piModelCatalog(options, cursor),
     async recoverStop(id) {
@@ -57,7 +63,10 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
       return { outcome: "failed", sessionId: null, error: evidence === "never_started"
         ? "Daemon restarted before Pi launched" : "Daemon restarted. Pi descendants are confirmed stopped; the previous turn outcome is unknown." };
     },
-    async startSession(run, emit, beforeLaunch) {
+    async startSession(run, emit, beforeLaunch, restriction) {
+      if (restriction && (!modernPi(config.version) || restriction.piVersion !== config.version)) {
+        throw new ProviderError("conflict", "Restricted Pi version changed");
+      }
       if (contexts.has(run.contextKey)) {
         const done = Promise.resolve<RemoteOutcome>({ outcome: "unavailable", sessionId: null, error: "Remote context is already running" });
         const unavailable = async () => { throw new ProviderError("conflict", "Remote context is already running"); };
@@ -99,8 +108,9 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const names = new Set(run.tools.map(tool => tool.name));
         const handle = backend.start({ runId: run.operationId, token: randomUUID(), lane: "foreground", cwd, sessionDir,
           sessionId: run.sessionId, prompt: run.prompt, systemPrompt: `${run.systemPrompt}\nRemote host: ${hostname()} (${platform()}). Remote working directory: ${cwd}`,
-          deadline: run.deadline ? new Date(run.deadline) : null, resources: "configured", model: run.model,
-          providerOptions: run.providerOptions, tools: run.tools.map(tool => ({ ...tool, reference: randomUUID() })),
+          deadline: run.deadline ? new Date(run.deadline) : null, resources: restriction ? "minimal" : "configured", model: run.model,
+          providerOptions: restriction ? { ...run.providerOptions, chronaRestrictedDelegation: true } : run.providerOptions,
+          tools: run.tools.map(tool => ({ ...tool, reference: randomUUID() })),
           events: {
             async progress() {}, async usage() {}, async resources() {},
             async question() { return { decision: "cancel" }; },
@@ -137,7 +147,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
           contexts.delete(run.contextKey);
           for (const reply of pending.values()) reply.reject(new Error("Pi operation ended"));
         });
-        return { done, inject: message => handle.inject(message), abort: () => handle.abort(),
+        return { cwd, done, inject: message => handle.inject(message), abort: () => handle.abort(),
           async toolResult(callId: string, result: ToolResult) {
             const digest = digestOf(result), replay = delivered.get(callId);
             if (replay === digest) return;

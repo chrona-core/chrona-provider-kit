@@ -180,9 +180,21 @@ function additionalExtensions(config: PiLaunchConfig, input: ProviderRunInput, b
 export function piArguments(config: PiLaunchConfig, input: ProviderRunInput, prompt: string, browser: string | null = null) {
   if (config.options.executionMode === "required-isolation") throw new Error(isolationError);
   const args = ["--mode", "rpc", "--session-dir", resolve(input.sessionDir), "--session-id", input.sessionId ?? randomUUID()];
-  for (const extension of additionalExtensions(config, input, browser)) args.push("-e", extension);
-  for (const skill of config.resources.skills) args.push("--skill", skill);
-  if (modernPi(config.version) && input.tools?.some(tool => !tool.direct)) {
+  const restricted = input.providerOptions?.chronaRestrictedDelegation === true;
+  if (restricted) {
+    if (!modernPi(config.version)) throw new Error("Restricted delegation requires Pi 1.3 or later");
+    const names = input.tools?.map(tool => tool.name) ?? [];
+    if (names.some(name => !/^m_[\w-]{1,62}$/.test(name)) || new Set(names).size !== names.length) {
+      throw new Error("Restricted delegation requires unique Chrona tool names");
+    }
+    args.push("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "-e", config.extension);
+    if (names.length) args.push("--tools", names.join(","));
+    else args.push("--no-tools");
+  } else {
+    for (const extension of additionalExtensions(config, input, browser)) args.push("-e", extension);
+    for (const skill of config.resources.skills) args.push("--skill", skill);
+  }
+  if (!restricted && modernPi(config.version) && input.tools?.some(tool => !tool.direct)) {
     args.push("--tools", "+tool_search,+codemode");
     const catalog = formatDeferredToolPrompt(input.tools, "codemode");
     if (catalog) prompt += `\n\n${catalog}`;

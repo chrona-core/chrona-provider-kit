@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { createDirectoryBrowser } from "./directories";
 import { createRemoteClient, createRemoteDaemon, digestOf, eventFrame, openTranscriptStore, providerManifest, type AgentDriver, type RemoteOutcome } from "../index";
 
 const token = "synthetic-daemon-secret-ff6839";
@@ -309,4 +310,63 @@ test("provider manifest preserves endpoint routing fields and read-only declarat
     health: { input: z.object({ providerId: z.string() }).strict(), output: z.object({ available: z.boolean() }), readOnly: true },
   });
   expect(manifest.tools[0]).toMatchObject({ readOnly: true, visibility: ["kernel"], parameters: { properties: { providerId: { type: "string" } } } });
+});
+
+test("[KERNEL-192] restricted HTTP launch fences version, daemon and parent cwd before dispatch", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "chrona-restricted-http-"));
+  const directories = await createDirectoryBrowser(cwd, [cwd]);
+  const executions: { id: string; cwd?: string; piVersion?: string }[] = [];
+  let version: string | null = "1.8.0";
+  const driver: AgentDriver = {
+    async health() { throw new Error("Unexpected health call"); }, async listModels() { return []; },
+    async restrictedConversationVersion() { return version; },
+    async startSession(input, _emit, beforeLaunch, restriction) {
+      beforeLaunch();
+      executions.push({ id: input.operationId, cwd: input.cwd ?? cwd, piVersion: restriction?.piVersion });
+      const done = Promise.withResolvers<RemoteOutcome>();
+      return { cwd: input.cwd ?? cwd, done: done.promise, async inject() {}, async toolResult() {},
+        async abort() { done.resolve({ outcome: "failed", sessionId: null, error: "Stopped by fixture" }); } };
+    },
+  };
+  const daemon = createRemoteDaemon({ driver, token, directories, journal: join(cwd, "operations.db") });
+  const send = (url: string | URL | Request, options?: RequestInit) => daemon.fetch(new Request(url, options));
+  const client = createRemoteClient("http://daemon", token, transport(send));
+  const post = (path: string, body: unknown) => send(`http://daemon/v1/operations/${path}`, { method: "POST",
+    headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  try {
+    await client.start(run);
+    expect((await send("http://daemon/v1/operations/run-a/restricted-conversation")).status).toBe(401);
+    const restriction = { ...await client.restrictedConversation(run.operationId), parentOperationId: run.operationId };
+    const child = { ...run, operationId: "child", contextKey: "b".repeat(64), deadline: new Date(Date.now() + 60_000).toISOString() };
+    const raw = (input: unknown, restrictionInput: unknown = restriction) => {
+      const payload = { run: input, restriction: restrictionInput };
+      return post("start-restricted", { ...payload, digest: digestOf(payload) });
+    };
+    for (const input of [{ ...child, deadline: null }, { ...child, sessionId: "prior-session" },
+      { ...child, providerOptions: { chronaRestrictedDelegation: false } }, { ...child, resources: "configured" },
+      { ...child, tools: [{ name: "bash", description: "Forbidden tool", parameters: {} }] }]) {
+      expect((await raw(input)).status).toBe(400);
+    }
+    const invalidLegacy = { ...child, providerOptions: { chronaRestrictedDelegation: true } };
+    expect((await post("start", { run: invalidLegacy, digest: digestOf(invalidLegacy) })).status).toBe(400);
+    expect((await raw(child, { ...restriction, version: 2 })).status).toBe(400);
+    expect((await raw(child, { ...restriction, binding: crypto.randomUUID() })).status).toBe(403);
+    expect((await raw(child, { ...restriction, piVersion: "1.8.1" })).status).toBe(403);
+    expect((await raw(child, { ...restriction, parentOperationId: "different" })).status).toBe(403);
+    expect((await raw({ ...child, cwd: tmpdir() })).status).toBe(403);
+    version = null;
+    await expect(client.restrictedConversation(run.operationId)).rejects.toMatchObject({ code: "forbidden" });
+    expect((await raw(child)).status).toBe(403);
+    expect(executions.map(item => item.id)).toEqual([run.operationId]);
+    version = "1.8.0";
+    await expect(client.abort(child.operationId, true)).rejects.toMatchObject({ code: "not_found" });
+    expect((await Promise.all([raw(child), raw(child)])).map(reply => reply.status)).toEqual([200, 200]);
+    expect(executions).toEqual([{ id: run.operationId, cwd, piVersion: undefined }, { id: child.operationId, cwd, piVersion: version }]);
+    await client.abort(child.operationId, true);
+    expect((await client.status(child.operationId)).outcome).toMatchObject({ outcome: "failed" });
+    await client.abort(run.operationId);
+    expect((await raw(child)).status).toBe(200);
+    expect((await raw({ ...child, operationId: "new-child" })).status).toBe(403);
+    expect(executions).toHaveLength(2);
+  } finally { daemon.close(); await rm(cwd, { recursive: true, force: true }); }
 });

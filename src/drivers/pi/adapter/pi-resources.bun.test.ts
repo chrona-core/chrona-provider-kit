@@ -19,6 +19,20 @@ async function fixture() {
 function input(workspace: string, resources: "minimal" | "configured"): ProviderRunInput {
   return { cwd: workspace, sessionDir: join(workspace, "sessions"), sessionId: "session-id", resources, lane: "foreground" } as ProviderRunInput;
 }
+test("restricted delegation includes only explicitly bridged tools and disables ambient resources", () => {
+  const config = piLaunchConfig({ command: "/fake-pi", expectedVersion: "1.8.0", chronaExtension: "/bridge.mjs",
+    webExtension: "/web.mjs", browserExtension: "/browser.mjs", agentUrl: "http://127.0.0.1" });
+  const delegated = { ...input("/fixture", "minimal"), providerOptions: { chronaRestrictedDelegation: true } };
+  const args = piArguments(config, delegated, "Fixture", "/browser");
+  for (const flag of ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]) {
+    expect(args).toContain(flag);
+  }
+  expect(args.filter(arg => arg === "-e")).toHaveLength(1);
+  expect(args).toContain("/bridge.mjs");
+  expect(args).not.toContain("/browser.mjs");
+  expect(args).not.toContain("/web.mjs");
+});
+
 for (const resources of ["configured", "minimal"] as const) test(`${resources} inherits user discovery and approvals with additive manifest/web/browser resources`, async () => {
   const f = await fixture(), loaded = readPiResources(f.file, f.profile, f.workspace);
   expect(loaded.error).toBeNull(); expect(loaded.resources).toEqual(f.value);

@@ -1,13 +1,14 @@
 import { previewFailure } from "./preview-bridge";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { realpathSync } from "node:fs";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
 import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
-import { directoryArgs, injectInput, operationId, remoteHealth, remoteStart, sequence, toolResultInput } from "./remote-protocol";
+import { directoryArgs, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput } from "./remote-protocol";
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
 const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400, forbidden: 403 } as const;
@@ -17,7 +18,8 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
   if (!token || /\s/.test(token)) throw new Error("A nonempty Bearer token without whitespace is required");
   const authorization = hash(`Bearer ${token}`);
   const operations = createOperations(journal);
-  const sessions = new Map<string, Promise<AgentSession>>();
+  const binding = randomUUID();
+  const sessions = new Map<string, { pending: Promise<AgentSession>; launched: boolean; stopping: boolean }>();
   const waiters = new Map<string, Set<() => void>>();
   let closed = false;
   const secrets = [token];
@@ -58,16 +60,52 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     operations.record(id, event);
     notify(id);
   }
-  async function start(request: Request) {
-    const { run, digest } = remoteStart.parse(await body(request));
-    if (digest !== digestOf(run)) throw new ProviderError("invalid", "Invalid operation digest");
+  function activeParent(id: string) {
+    const parent = sessions.get(id);
+    if (!parent?.launched || parent.stopping || operations.status(id).outcome) {
+      throw new ProviderError("forbidden", "Restricted conversation requires a live parent on this daemon");
+    }
+    return parent;
+  }
+  async function start(request: Request, restricted = false) {
+    const raw = await body(request);
+    const input = restricted ? restrictedStart.parse(raw) : remoteStart.parse(raw);
+    const { run, digest } = input;
+    const restriction = "restriction" in input ? input.restriction : undefined;
+    if (digest !== digestOf(restriction ? { run, restriction } : run)) throw new ProviderError("invalid", "Invalid operation digest");
     const id = run.operationId;
     if (operations.claimed(id, digest)) return Response.json({ operationId: id });
     if (run.cwd && !directories) throw new ProviderError("forbidden", "Custom working directories are unavailable");
-    const approved = run.cwd && directories ? { ...run, cwd: await directories.resolve(run.cwd) } : run;
+    let cwd = run.cwd;
+    if (restriction) {
+      if (!directories || restriction.binding !== binding || restriction.parentOperationId === id) {
+        throw new ProviderError("forbidden", "Restricted conversation binding changed");
+      }
+      const parent = activeParent(restriction.parentOperationId);
+      const parentCwd = (await parent.pending).cwd;
+      if (!parentCwd || await directories.resolve(parentCwd) !== parentCwd ||
+          cwd && await directories.resolve(cwd) !== parentCwd) {
+        throw new ProviderError("forbidden", "Restricted conversation cannot change the parent directory");
+      }
+      if (await driver.restrictedConversationVersion?.(true) !== restriction.piVersion) {
+        throw new ProviderError("forbidden", "Restricted Pi version is unavailable or changed");
+      }
+      activeParent(restriction.parentOperationId);
+      cwd = parentCwd;
+    } else if (cwd && directories) cwd = await directories.resolve(cwd);
+    const approved = { ...run, cwd };
     if (operations.claim(id, digest)) {
-      const pending = Promise.resolve().then(() => driver.startSession(approved, event => record(id, event), () => operations.markLaunched(id)));
-      sessions.set(id, pending);
+      const entry = { launched: false, stopping: false, pending: Promise.resolve().then(() =>
+        driver.startSession(approved, event => record(id, event), () => {
+          if (restriction) {
+            activeParent(restriction.parentOperationId);
+            if (realpathSync(cwd!) !== cwd) throw new ProviderError("forbidden", "Parent directory changed before launch");
+          }
+          operations.markLaunched(id);
+          entry.launched = true;
+        }, restriction)) };
+      sessions.set(id, entry);
+      const { pending } = entry;
       void pending.then(session => session.done).then(outcome => {
         if (!closed && !operations.status(id).outcome) record(id, { kind: "settled", outcome });
       }).catch(error => {
@@ -89,11 +127,15 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     return operations.status(id);
   }
   async function control(request: Request, id: string, action: string) {
-    if (action === "abort" && operations.cancelPending(id)) { notify(id); return Response.json({ requested: true }); }
+    const abort = action === "abort" || action === "abort-restricted";
+    if (action === "abort-restricted") operations.status(id);
+    const entry = sessions.get(id);
+    if (abort && entry) entry.stopping = true;
+    if (abort && operations.cancelPending(id)) { notify(id); return Response.json({ requested: true }); }
     const status = await observe(id);
     if (action === "release") { operations.release(id); notify(id); return Response.json({ released: true }); }
-    if (action === "abort" && status.outcome) return Response.json({ requested: true });
-    const session = await sessions.get(id);
+    if (abort && status.outcome) return Response.json({ requested: true });
+    const session = await entry?.pending;
     if (!session || status.outcome) throw new ProviderError("unknown", "Operation requires reconciliation");
     if (action === "inject") {
       await session.inject(injectInput.parse(await body(request)).message);
@@ -148,10 +190,18 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       }
       if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
       if (route === "POST /v1/operations/start") return await start(request);
-      const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|inject|tool-result|release)$/.exec(url.pathname);
+      if (route === "POST /v1/operations/start-restricted") return await start(request, true);
+      const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|abort-restricted|inject|tool-result|release|restricted-conversation)$/.exec(url.pathname);
       if (!match) throw new ProviderError("not_found", "Endpoint not found");
       const id = operationId.parse(match[1]), action = match[2];
       if (request.method === "GET" && action === "status") return Response.json(await observe(id));
+      if (request.method === "GET" && action === "restricted-conversation") {
+        activeParent(id);
+        const piVersion = await driver.restrictedConversationVersion?.();
+        if (!directories || !piVersion) throw new ProviderError("forbidden", "Restricted conversation is unavailable");
+        activeParent(id);
+        return Response.json({ version: 1, piVersion, binding });
+      }
       if (request.method === "GET" && action === "events") {
         const after = sequence.parse(Number(url.searchParams.get("afterSeq") ?? "0"));
         const waitMs = z.number().int().min(0).max(25_000).parse(Number(url.searchParams.get("waitMs") ?? "0"));
@@ -163,7 +213,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
         const payload = frames.map(frame => `id: ${frame.seq}\ndata: ${JSON.stringify(frame)}\n\n`);
         return new Response(payload.join(""), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
       }
-      if (request.method === "POST" && ["abort", "inject", "tool-result", "release"].includes(action)) return await control(request, id, action);
+      if (request.method === "POST" && ["abort", "abort-restricted", "inject", "tool-result", "release"].includes(action)) return await control(request, id, action);
       throw new ProviderError("not_found", "Endpoint not found");
     } catch (error) {
       if (directories && ["/v1/preview", "/v1/preview/content"].includes(new URL(request.url).pathname)) return previewFailure(error);

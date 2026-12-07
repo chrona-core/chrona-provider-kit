@@ -10,8 +10,19 @@ const callId = z.string().min(1).max(200);
 export const remoteRun = runtimeStartSchema.pick({ prompt: true, systemPrompt: true, deadline: true,
   sessionId: true, model: true, providerOptions: true }).extend({
   beforeAgentStart: z.literal(true).optional(), operationId, contextKey: sha256, cwd: z.string().min(1).max(8192).optional(), tools: z.array(runtimeToolSchema.omit({ reference: true }).extend({ name: toolName })).max(2000),
-}).strict();
+}).strict().refine(run => !Object.hasOwn(run.providerOptions ?? {}, "chronaRestrictedDelegation") &&
+  !Object.hasOwn(run.providerOptions ?? {}, "chronaRestrictedParentRunId"), "Restricted launches require the restricted conversation endpoint");
 export const remoteStart = z.object({ digest: sha256, run: remoteRun }).strict();
+export const restrictedConversation = z.strictObject({
+  version: z.literal(1), piVersion: z.string().regex(/^1\.\d+\.\d+$/).max(32), binding: z.uuid(),
+});
+export const restrictedRun = remoteRun.safeExtend({
+  sessionId: z.null(), deadline: z.iso.datetime({ offset: true }),
+  providerOptions: z.strictObject({ model: z.string().min(1).max(500).optional(),
+    thinking: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).optional() }).optional(),
+});
+export const restrictedStart = z.strictObject({ digest: sha256, run: restrictedRun,
+  restriction: restrictedConversation.extend({ parentOperationId: operationId }) });
 const directoryPolicy = z.strictObject({ mode: z.enum(["unrestricted", "restricted"]), allowedRoots: z.array(z.string()) });
 export const remoteHealth = runtimeHealthSchema.extend({
   beforeAgentStart: z.literal(true).optional(),
