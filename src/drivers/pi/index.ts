@@ -4,6 +4,7 @@ import { hostname, platform } from "node:os";
 import { createPiSessions } from "./adapter/index";
 import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
 import { piTranscriptPage } from "./adapter/pi-transcript";
+import { createPiToolProgress, projectPiSubagents } from "./adapter/subagent-transcript";
 import { findPiSessionFile } from "./adapter/pi-session-resume";
 import { piModelCatalog } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";
@@ -13,7 +14,7 @@ import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from
 import { digestOf, ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
 
-async function scanCompleteTranscript(sessionDir: string, file: string, seen: Set<string>, cursor?: string, onItem?: (item: Awaited<ReturnType<typeof piTranscriptPage>>["items"][number]) => void) {
+async function scanCompleteTranscript(sessionDir: string, file: string, seen: Set<string>, cursor?: string, onItem?: (item: Awaited<ReturnType<typeof piTranscriptPage>>["items"][number]) => Promise<void>) {
   let nextCursor = cursor;
   for (;;) {
     let page: Awaited<ReturnType<typeof piTranscriptPage>>;
@@ -29,7 +30,7 @@ async function scanCompleteTranscript(sessionDir: string, file: string, seen: Se
       if (item.id === "pi:transcript-tail-truncated" || (item.kind === "text" && item.partial)) continue;
       if (item.id && !seen.has(item.id)) {
         seen.add(item.id);
-        onItem?.(item);
+        await onItem?.(item);
       }
     }
     if (!page.nextCursor || page.nextCursor === nextCursor) return page.nextCursor ?? undefined;
@@ -89,11 +90,24 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         let file = await sessionFile();
         let cursor = file ? await scanCompleteTranscript(sessionDir, file, seen) : undefined;
         let partial = "";
+        const progress = createPiToolProgress();
+        const subagentCalls = new Map<string, Extract<Awaited<ReturnType<typeof piTranscriptPage>>['items'][number], { kind: 'tool' }>>();
         let mirroring: Promise<void> = Promise.resolve();
         function mirror(includeLive = false) {
           mirroring = mirroring.then(async () => {
             file = await sessionFile();
-            if (file) cursor = await scanCompleteTranscript(sessionDir, file, seen, cursor, item => emit({ kind: "transcript_item", item }));
+            if (file) cursor = await scanCompleteTranscript(sessionDir, file, seen, cursor, async item => {
+              if (item.kind === "tool" && item.tool === "subagent" && item.callId) {
+                subagentCalls.set(item.callId, item);
+              } else if (item.kind === "result" && item.tool === "subagent" && item.callId) {
+                const call = subagentCalls.get(item.callId);
+                subagentCalls.delete(item.callId);
+                const projected = await projectPiSubagents(call ? [call, item] : [item], { sessionDir, limit: 300, live: progress });
+                for (const child of projected) if (child.kind === "result") emit({ kind: "transcript_item", item: child });
+                return;
+              }
+              emit({ kind: "transcript_item", item });
+            });
             let text = "";
             if (includeLive) {
               const last = readPiLiveReply({ sessionDir, runId: run.operationId });
@@ -108,13 +122,19 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const names = new Set(run.tools.map(tool => tool.name));
         const handle = backend.start({ runId: run.operationId, token: randomUUID(), lane: "foreground", cwd, sessionDir,
           sessionId: run.sessionId, prompt: run.prompt, systemPrompt: `${run.systemPrompt}\nRemote host: ${hostname()} (${platform()}). Remote working directory: ${cwd}`,
-          deadline: run.deadline ? new Date(run.deadline) : null, resources: restriction ? "minimal" : "configured", model: run.model,
+          deadline: run.deadline ? new Date(run.deadline) : null, resources: restriction ? "minimal" : "configured", model: run.model, images: run.images,
           providerOptions: restriction ? { ...run.providerOptions, chronaRestrictedDelegation: true } : run.providerOptions,
           tools: run.tools.map(tool => ({ ...tool, reference: randomUUID() })),
           events: {
             async progress() {}, async usage() {}, async resources() {},
             async question() { return { decision: "cancel" }; },
             async raw(event) {
+              const callId = progress.receive(event);
+              if (callId && event.type !== "tool_execution_end") {
+                if (event.type === "tool_execution_start") await mirror();
+                const output = progress.output(callId), subagents = progress.read(callId);
+                if (output || subagents || event.type === "tool_execution_update") emit({ kind: "live_tool", callId, output, subagents });
+              }
               if (event.type === "message_update" || event.type === "message_end" || event.type === "tool_execution_end" || event.type === "agent_end") await mirror(true);
             },
           },

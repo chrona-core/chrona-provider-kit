@@ -368,5 +368,12 @@ test("[KERNEL-192] restricted HTTP launch fences version, daemon and parent cwd 
     expect((await raw(child)).status).toBe(200);
     expect((await raw({ ...child, operationId: "new-child" })).status).toBe(403);
     expect(executions).toHaveLength(2);
+    const project = await mkdtemp(join(cwd, "project-"));
+    const projectTarget = { ...await client.restrictedConversation(), projectRoot: project };
+    const projectChild = { ...child, operationId: "project-child", cwd: project };
+    expect((await raw({ ...projectChild, cwd }, projectTarget)).status).toBe(403);
+    await client.startRestricted(projectChild, projectTarget);
+    expect(executions.at(-1)).toEqual({ id: "project-child", cwd: project, piVersion: version });
+    await client.abort(projectChild.operationId, true);
   } finally { daemon.close(); await rm(cwd, { recursive: true, force: true }); }
 });

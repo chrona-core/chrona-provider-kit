@@ -2,12 +2,14 @@ import { previewFailure } from "./preview-bridge";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { realpathSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
 import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
+import { clipSubagentProjection } from "@chrona/contracts/steward";
 import { directoryArgs, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput } from "./remote-protocol";
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
@@ -52,8 +54,14 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     if (event.kind === "tool_call") {
       // Arguments are needed verbatim for delegation. Refuse to persist this call if it contains the daemon credential.
       if (JSON.stringify(event).includes(JSON.stringify(token).slice(1, -1))) throw new ProviderError("invalid", "Tool request contains a transport credential");
-    } else if (event.kind === "transcript_item" || event.kind === "live_partial") {
+    } else if (event.kind === "transcript_item" || event.kind === "live_partial" || event.kind === "live_tool") {
       event = redactTranscript(event, secrets);
+      if (event.kind === "live_tool") {
+        event.output = event.output?.slice(0, 24_000);
+        event.subagents = event.subagents?.map(clipSubagentProjection);
+      } else if (event.kind === "transcript_item" && event.item.kind !== "text" && event.item.subagent) {
+        event.item.subagent = clipSubagentProjection(event.item.subagent);
+      }
     } else if (event.kind === "settled" && event.outcome.error) {
       event = { ...event, outcome: { ...event.outcome, error: redact(event.outcome.error, secrets) } };
     }
@@ -67,6 +75,11 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     }
     return parent;
   }
+  async function restrictedCapability() {
+    const piVersion = await driver.restrictedConversationVersion?.();
+    if (!directories || !piVersion) throw new ProviderError("forbidden", "Restricted conversation is unavailable");
+    return { version: 1, piVersion, binding };
+  }
   async function start(request: Request, restricted = false) {
     const raw = await body(request);
     const input = restricted ? restrictedStart.parse(raw) : remoteStart.parse(raw);
@@ -77,29 +90,44 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     if (operations.claimed(id, digest)) return Response.json({ operationId: id });
     if (run.cwd && !directories) throw new ProviderError("forbidden", "Custom working directories are unavailable");
     let cwd = run.cwd;
+    const parentId = restriction && "parentOperationId" in restriction ? restriction.parentOperationId : undefined;
+    const projectRoot = restriction && "projectRoot" in restriction ? restriction.projectRoot : undefined;
     if (restriction) {
-      if (!directories || restriction.binding !== binding || restriction.parentOperationId === id) {
+      if (!directories || restriction.binding !== binding || parentId === id) {
         throw new ProviderError("forbidden", "Restricted conversation binding changed");
       }
-      const parent = activeParent(restriction.parentOperationId);
-      const parentCwd = (await parent.pending).cwd;
-      if (!parentCwd || await directories.resolve(parentCwd) !== parentCwd ||
-          cwd && await directories.resolve(cwd) !== parentCwd) {
-        throw new ProviderError("forbidden", "Restricted conversation cannot change the parent directory");
+      if (projectRoot !== undefined) {
+        if (!cwd || await directories.resolve(projectRoot) !== projectRoot || await directories.resolve(cwd) !== cwd) {
+          throw new ProviderError("forbidden", "Restricted project paths must be canonical");
+        }
+        const delta = relative(projectRoot, cwd);
+        if (delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
+          throw new ProviderError("forbidden", "Restricted directory escapes its project root");
+        }
+      } else if (parentId) {
+        const parentCwd = (await activeParent(parentId).pending).cwd;
+        if (!parentCwd || await directories.resolve(parentCwd) !== parentCwd || cwd && await directories.resolve(cwd) !== parentCwd) {
+          throw new ProviderError("forbidden", "Restricted conversation cannot change the parent directory");
+        }
+        cwd = parentCwd;
       }
       if (await driver.restrictedConversationVersion?.(true) !== restriction.piVersion) {
         throw new ProviderError("forbidden", "Restricted Pi version is unavailable or changed");
       }
-      activeParent(restriction.parentOperationId);
-      cwd = parentCwd;
+      if (parentId) activeParent(parentId);
     } else if (cwd && directories) cwd = await directories.resolve(cwd);
     const approved = { ...run, cwd };
     if (operations.claim(id, digest)) {
+      const liveTools = request.headers.get("Chrona-Live-Tools") === "1";
       const entry = { launched: false, stopping: false, pending: Promise.resolve().then(() =>
-        driver.startSession(approved, event => record(id, event), () => {
+        driver.startSession(approved, event => {
+          if (liveTools || event.kind !== "live_tool") record(id, event);
+        }, () => {
           if (restriction) {
-            activeParent(restriction.parentOperationId);
-            if (realpathSync(cwd!) !== cwd) throw new ProviderError("forbidden", "Parent directory changed before launch");
+            if (parentId) activeParent(parentId);
+            if (realpathSync(cwd!) !== cwd || projectRoot && realpathSync(projectRoot) !== projectRoot) {
+              throw new ProviderError("forbidden", "Restricted directory changed before launch");
+            }
           }
           operations.markLaunched(id);
           entry.launched = true;
@@ -159,7 +187,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       if (route === "GET /v1/health") {
         const health = await driver.health();
         const drivers = directories ? [{ driver: "pi", label: "Pi", available: health.available,
-          capabilities: { conversation: true, completion: false, native: false, images: false, interactions: false, resume: true, liveTranscript: true },
+          capabilities: { conversation: true, completion: false, native: false, images: true, interactions: false, resume: true, liveTranscript: true },
           workspaceRoot: health.workspaceRoot, directoryPolicy: directories.policy }] : undefined;
         return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }) }, secrets)));
       }
@@ -190,6 +218,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       }
       if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
       if (route === "POST /v1/operations/start") return await start(request);
+      if (route === "GET /v1/restricted-projects") return Response.json(await restrictedCapability());
       if (route === "POST /v1/operations/start-restricted") return await start(request, true);
       const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|abort-restricted|inject|tool-result|release|restricted-conversation)$/.exec(url.pathname);
       if (!match) throw new ProviderError("not_found", "Endpoint not found");
@@ -197,10 +226,9 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       if (request.method === "GET" && action === "status") return Response.json(await observe(id));
       if (request.method === "GET" && action === "restricted-conversation") {
         activeParent(id);
-        const piVersion = await driver.restrictedConversationVersion?.();
-        if (!directories || !piVersion) throw new ProviderError("forbidden", "Restricted conversation is unavailable");
+        const capability = await restrictedCapability();
         activeParent(id);
-        return Response.json({ version: 1, piVersion, binding });
+        return Response.json(capability);
       }
       if (request.method === "GET" && action === "events") {
         const after = sequence.parse(Number(url.searchParams.get("afterSeq") ?? "0"));

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";
 import type { PreviewRequest } from "./preview-bridge";
-import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type remoteRun, type toolResultInput } from "./remote-protocol";
+import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type restrictedLaunch, type remoteRun, type toolResultInput } from "./remote-protocol";
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
   async function request(path: string, payload?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) {
@@ -11,7 +11,8 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     const signal = options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
     const response = await transport(`${endpoint}/v1/${path}`, {
       method: payload === undefined ? "GET" : "POST", redirect: "error", signal,
-      headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }) },
+      headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1" } : {}) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
     if (response.ok) return response;
@@ -55,10 +56,10 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     async start(run: z.infer<typeof remoteRun>) {
       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
     },
-    async restrictedConversation(id: string) {
-      return restrictedConversation.parse(await (await request(`operations/${id}/restricted-conversation`)).json());
+    async restrictedConversation(id?: string) {
+      return restrictedConversation.parse(await (await request(id ? `operations/${id}/restricted-conversation` : "restricted-projects")).json());
     },
-    async startRestricted(input: z.infer<typeof restrictedRun>, restriction: z.infer<typeof restrictedConversation> & { parentOperationId: string }) {
+    async startRestricted(input: z.infer<typeof restrictedRun>, restriction: z.infer<typeof restrictedLaunch>) {
       const run = restrictedRun.parse(input);
       const payload = { run, restriction };
       const reply = await request("operations/start-restricted", { ...payload, digest: digestOf(payload) });
