@@ -25,6 +25,8 @@ test("[PKIT-004] authenticated start attaches to a durable claim and reconnect r
       beforeLaunch();
       launches++;
       emit({ kind: "live_partial", text: `Authorization: Bearer ${token}` });
+      emit({ kind: "live_partial", text: "checking", thinking: true });
+      emit({ kind: "transcript_item", item: { kind: "user", at: "now", inputDigest: "a".repeat(64) } });
       emit({ kind: "transcript_item", item: { kind: "text", at: "now", text: "hello" } });
       return { done: done.promise, async inject() {}, async abort() {}, async toolResult() {} };
     },
@@ -33,7 +35,7 @@ test("[PKIT-004] authenticated start attaches to a durable claim and reconnect r
   const request = (path: string, body?: unknown, authorized = true) => daemon.fetch(new Request(`http://daemon/v1/${path}`, {
     method: body ? "POST" : "GET", headers: authorized ? { Authorization: `Bearer ${token}` } : {}, body: body ? JSON.stringify(body) : undefined,
   }));
-  const events = async (after: number) => (await (await request(`operations/run-a/events?afterSeq=${after}`)).text()).split("\n")
+  const events = async (after: number, extended = false) => (await (await request(`operations/run-a/events?afterSeq=${after}${extended ? "&transcript=2" : ""}`)).text()).split("\n")
     .filter(line => line.startsWith("data: ")).map(line => eventFrame.parse(JSON.parse(line.slice(6))));
   const start = (input = run) => request("operations/start", { run: input, digest: digestOf(input) });
   try {
@@ -42,7 +44,11 @@ test("[PKIT-004] authenticated start attaches to a durable claim and reconnect r
     expect((await start({ ...run, prompt: "different" })).status).toBe(409);
     expect(launches).toBe(1);
     const first = await events(0);
-    expect(first.map(frame => frame.seq)).toEqual([1, 2]);
+    expect(first.map(frame => frame.seq)).toEqual([1, 2, 3, 4]);
+    expect(first.slice(1, 3).map(frame => frame.event)).toEqual(Array(2).fill({ kind: "live_partial", text: "" }));
+    expect((await events(1, true)).slice(0, 2).map(frame => frame.event)).toMatchObject([
+      { kind: "live_partial", text: "checking", thinking: true }, { kind: "transcript_item", item: { kind: "user" } },
+    ]);
     expect(JSON.stringify(first)).not.toContain(token);
     expect(JSON.stringify(first)).toContain("[redacted]");
     expect(await events(1)).toEqual(first.slice(1));
@@ -50,14 +56,14 @@ test("[PKIT-004] authenticated start attaches to a durable claim and reconnect r
     expect((await request("operations/run-a/release", {})).status).toBe(409);
     expect(await events(0)).toEqual(first);
     expect((await request("operations/run-a/abort", {})).status).toBe(200);
-    expect(await events(2)).toEqual([]);
+    expect(await events(4)).toEqual([]);
     done.resolve({ outcome: "failed", sessionId: null, error: token });
-    const settled = [eventFrame.parse({ seq: 3, event: { kind: "settled", outcome: { outcome: "failed", sessionId: null, error: "[redacted]" } } })];
+    const settled = [eventFrame.parse({ seq: 5, event: { kind: "settled", outcome: { outcome: "failed", sessionId: null, error: "[redacted]" } } })];
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(await events(2)).toEqual(settled);
+    expect(await events(4)).toEqual(settled);
     daemon.close();
     daemon = createRemoteDaemon({ driver, token, journal });
-    expect(await events(2)).toEqual(settled);
+    expect(await events(4)).toEqual(settled);
     expect(await (await request("operations/run-a/status")).json()).toEqual({ operationId: "run-a", outcome: { outcome: "failed", sessionId: null, error: "[redacted]" }, failure: false });
     expect((await start()).status).toBe(200);
     expect(launches).toBe(1);

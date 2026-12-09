@@ -31,9 +31,10 @@ const reply=(c,data={})=>emit({id:c.id,type:'response',command:c.type,success:tr
 function run() {
  streaming=true; cycle++; emit({type:'agent_start'});
  if(mode==='stream'){
-  const delta=text=>emit({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:text}});
-  delta('你好 abcd');
-  setTimeout(()=>delta('ab 世界'),140);
+  const delta=(text,type='text_delta',contentIndex=1)=>emit({type:'message_update',assistantMessageEvent:{type,contentIndex,delta:text}});
+  delta('先核对','thinking_delta',0);
+  setTimeout(()=>delta('你好 abcd'),100);
+  setTimeout(()=>delta('ab 世界'),240);
  }
  setTimeout(()=>{
   if(mode==='error') emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'failed '+'private-run-token'}});
@@ -142,7 +143,8 @@ test("Pi transcript exposes growing assistant text before completion without spl
   const handle = f.provider.start({ ...f.input, token: "abcdab" });
   const read = (id = runId) => f.provider.transcript!({ sessionDir, limit: 1, runId: id });
   try {
-    await until(async () => (await read()).some(item => item.kind === "text" && item.text === "你好 "));
+    await until(async () => (await read()).some(item => item.kind === "text" && item.thinking && item.text === "先核对"));
+    await until(async () => (await read()).some(item => item.kind === "text" && !item.thinking && item.text === "你好 "));
     await until(async () => (await read()).some(item => item.kind === "text" && item.text === "你好 [redacted] 世界" && item.id === f.input.runId && item.partial));
     expect(await read("previous-run")).toMatchObject([{ kind: "text", text: "previous reply" }]);
     expect((await handle.done).outcome).toBe("finished");

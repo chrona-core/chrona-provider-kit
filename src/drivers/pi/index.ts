@@ -100,6 +100,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         let file = await sessionFile();
         let cursor = file ? await scanCompleteTranscript(sessionDir, file, seen) : undefined;
         let partial = "";
+        let thinking: true | undefined;
         const progress = createPiToolProgress();
         const subagentCalls = new Map<string, Extract<Awaited<ReturnType<typeof piTranscriptPage>>['items'][number], { kind: 'tool' }>>();
         const asyncLaunches = new Map<string, SubagentProjection>();
@@ -131,14 +132,21 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
                 }
                 return;
               }
+              if (item.kind === "text" && partial) {
+                emit({ kind: "live_partial", text: "" });
+                partial = "";
+                thinking = undefined;
+              }
               emit({ kind: "transcript_item", item });
             });
-            let text = "";
-            if (includeLive) {
-              const last = readPiLiveReply({ sessionDir, runId: run.operationId });
-              if (last?.kind === "text" && last.partial) text = last.text;
+            const last = includeLive ? readPiLiveReply({ sessionDir, runId: run.operationId }) : undefined;
+            const text = last?.kind === "text" && last.partial ? last.text : "";
+            const nextThinking = last?.kind === "text" ? last.thinking : undefined;
+            if (text !== partial || nextThinking !== thinking) {
+              emit({ kind: "live_partial", text, ...(nextThinking ? { thinking: true } : {}) });
+              partial = text;
+              thinking = nextThinking;
             }
-            if (text !== partial) { emit({ kind: "live_partial", text }); partial = text; }
           });
           return mirroring;
         }

@@ -14,7 +14,8 @@ import { directoryArgs, driverLabels, injectInput, operationId, remoteHealth, re
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
 const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400, forbidden: 403 } as const;
-const maxBody = 8 * 1024 * 1024;
+// Chrona admits up to 20 MiB of images. Allow their base64 encoding and the run envelope.
+const maxBody = 32 * 1024 * 1024;
 
 type DaemonOptions = { driver: AgentDriver; token: string; journal: string; directories?: DirectoryBrowser;
   driverId?: RemoteDriver; codex?: { driver: AgentDriver; journal: string } };
@@ -64,7 +65,7 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
       if (event.kind === "live_tool") {
         event.output = event.output?.slice(0, 24_000);
         event.subagents = event.subagents?.map(clipSubagentProjection);
-      } else if (event.kind === "transcript_item" && event.item.kind !== "text" && event.item.subagent) {
+      } else if (event.kind === "transcript_item" && (event.item.kind === "tool" || event.item.kind === "result") && event.item.subagent) {
         event.item.subagent = clipSubagentProjection(event.item.subagent);
       }
     } else if (event.kind === "settled" && event.outcome.error) {
@@ -206,12 +207,12 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
       if (route === "GET /v1/health") {
         const health = await driver.health();
         const drivers = directories ? [{ driver: driverId, label: driverLabels[driverId], available: health.available,
-          capabilities: { conversation: true, completion: false, native: false, images: driverId === "pi", interactions: false, resume: true, liveTranscript: true as const },
+          capabilities: { conversation: true, completion: false, native: false, images: true, interactions: false, resume: true, liveTranscript: true as const },
           workspaceRoot: health.workspaceRoot, directoryPolicy: directories.policy }] : undefined;
         if (drivers && codex) {
           const other = await codex.driver.health();
           drivers.push({ ...drivers[0], driver: "codex", label: driverLabels.codex, available: other.available,
-            workspaceRoot: other.workspaceRoot, capabilities: { ...drivers[0].capabilities, images: false } });
+            workspaceRoot: other.workspaceRoot });
         }
         return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }) }, secrets)));
       }
@@ -262,7 +263,14 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
           await waitForEvent(id, waitMs, request.signal);
           frames = operations.events(id, after);
         }
-        const payload = frames.map(frame => `id: ${frame.seq}\ndata: ${JSON.stringify(frame)}\n\n`);
+        const extended = url.searchParams.get("transcript") === "2";
+        const payload = frames.map(frame => {
+          const event = frame.event;
+          const needsExtended = event.kind === "live_partial" && event.thinking || event.kind === "transcript_item" &&
+            (event.item.kind === "user" || event.item.kind === "text" && event.item.thinking);
+          const output = !extended && needsExtended ? { ...frame, event: { kind: "live_partial", text: "" } } : frame;
+          return `id: ${frame.seq}\ndata: ${JSON.stringify(output)}\n\n`;
+        });
         return new Response(payload.join(""), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
       }
       if (request.method === "POST" && ["abort", "abort-restricted", "inject", "tool-result", "release"].includes(action)) return await control(request, id, action);

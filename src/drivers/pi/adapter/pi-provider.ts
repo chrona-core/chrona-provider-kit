@@ -101,6 +101,7 @@ class PiRun {
   private streaming = false;
   private liveText = "";
   private liveAt = "";
+  private liveBlock?: string;
   private sessionSettled = false;
   private awaitingInitialPrompt = true;
   private readonly asyncSubagents = new Map<string, number>();
@@ -355,10 +356,17 @@ class PiRun {
     if (liveReplies.get(this.input.sessionDir)?.owner === this) liveReplies.delete(this.input.sessionDir);
     this.liveText = "";
     this.liveAt = "";
+    this.liveBlock = undefined;
   }
   private updateLiveReply(event: RecordValue) {
     const update = object(event.assistantMessageEvent);
-    if (this.inactive() || update.type !== "text_delta" || typeof update.delta !== "string") return;
+    const thinking = update.type === "thinking_delta";
+    if (this.inactive() || (!thinking && update.type !== "text_delta") || typeof update.delta !== "string") return;
+    const block = `${update.type}:${typeof update.contentIndex === 'number' ? update.contentIndex : 0}`;
+    if (this.liveBlock !== block) {
+      this.clearLiveReply();
+      this.liveBlock = block;
+    }
     const limit = 24_000;
     const secrets = this.secrets.filter(Boolean).sort((a, b) => b.length - a.length);
     const capacity = limit + (secrets[0]?.length ?? 0);
@@ -373,7 +381,7 @@ class PiRun {
       }
     }
     liveReplies.set(this.input.sessionDir, { owner: this, item: { id: this.input.runId, at: this.liveAt, kind: "text", partial: true,
-      text: providerText(masked.slice(0, end), [], limit, true) } });
+      text: providerText(masked.slice(0, end), [], limit, true), ...(thinking ? { thinking: true } : {}) } });
   }
   private observe(event: RecordValue) {
     this.raw?.receive(event);

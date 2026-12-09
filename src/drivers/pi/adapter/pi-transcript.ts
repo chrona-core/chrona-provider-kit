@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -65,8 +66,12 @@ function items(entry: Entry, messageId: string, redact: Redact): ProviderTranscr
   const message = entry.message, at = entry.timestamp ?? "";
   if (entry.type !== "message" || !message) return [];
   const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content.filter((block): block is Block => block !== null && typeof block === "object") : [];
+  if (message.role === "user") {
+    const text = blocks.filter(block => block.type === "text").map(block => block.text ?? "").join("\n");
+    return text ? [{ at, kind: "user", inputDigest: createHash("sha256").update(text).digest("hex") }] : [];
+  }
   if (message.role === "assistant") return blocks.flatMap<ProviderTranscriptItem>(block => {
-    if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text.trim(), messageId }];
+    if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text, messageId }];
     if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name, args: JSON.stringify(block.arguments ?? {}), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
     return [];
   });
@@ -88,7 +93,12 @@ function parse(line: Buffer, file: string, offset: number, redact: Redact): Prov
   if (entry.type === "custom_message") {
     return piSubagentCompletions(entry, entry.timestamp ?? "", recordId, value => redact(value, Number.MAX_SAFE_INTEGER));
   }
-  return items(entry, recordId, redact).map((item, block) => ({ ...item, id: `${recordId}:${block}` }));
+  return items(entry, recordId, redact).map((item, index) => {
+    if (item.kind === "user") return { ...item, id: `${recordId}:user` };
+    const id = `${recordId}:${index}`;
+    return item.kind === "tool" ? { ...item, id, args: redact(item.args, Number.MAX_SAFE_INTEGER) }
+      : { ...item, id, text: redact(item.text, Number.MAX_SAFE_INTEGER) };
+  });
 }
 
 
@@ -138,10 +148,7 @@ function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: str
       continue;
     }
     for (; blockIndex < normalized.length; blockIndex++) {
-      const source = normalized[blockIndex];
-      const item = source.kind === "tool"
-        ? { ...source, args: redact(source.args, Number.MAX_SAFE_INTEGER) }
-        : { ...source, text: redact(source.text, Number.MAX_SAFE_INTEGER) };
+      const item = normalized[blockIndex];
       const bytes = Buffer.byteLength(JSON.stringify(item));
       const nextCursor = blockIndex + 1 < normalized.length ? continuation(offset, blockIndex + 1, false) : continuation(end, 0, false);
       const added = bytes + 1 + overhead(nextCursor) > PI_TRANSCRIPT_MAX_BYTES
@@ -252,7 +259,7 @@ async function recentSource(sessionDir: string) {
 /**
  * Legacy tail contract. Bound source scanning to a recent 1 MiB window and
  * retained JSON bytes, with an explicit notice for unread source or items.
- * Thinking, user prompts and non-message records never enter the transcript.
+ * User content is represented only by a digest for locating applied inputs.
  */
 export async function piTranscript({ sessionDir, limit }: { sessionDir: string; limit: number }): Promise<ProviderTranscriptItem[]> {
   validateLimit(limit);

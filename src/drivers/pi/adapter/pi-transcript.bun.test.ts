@@ -7,7 +7,7 @@ import fc from "fast-check";
 import { piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
 
 const contents = (items: ProviderTranscriptItem[]) => items.map(({ id: _id, ...item }) => {
-  if (item.kind === "result") return item;
+  if (item.kind === "result" || item.kind === "user") return item;
   const { messageId: _messageId, ...content } = item;
   return content;
 });
@@ -38,7 +38,7 @@ test("[PKIT-023] Pi transcript pages recover every generated block across record
       const expected: ProviderTranscriptItem[] = [];
       for (const [fileIndex, records] of files.entries()) {
         const name = `${fileIndex}.jsonl`;
-        let source = JSON.stringify({ type: "message", message: { role: "user", content: "ignored" } }) + "\n";
+        let source = JSON.stringify({ type: "session" }) + "\n";
         for (const record of records) {
           const messageId = `${name}:${Buffer.byteLength(source)}`;
           const blocks = record.map((text, index) => {
@@ -46,7 +46,7 @@ test("[PKIT-023] Pi transcript pages recover every generated block across record
             expected.push({ kind: "text", at: "2026-11-07T12:00:00Z", id: `${messageId}:${index}`, messageId, text: visible });
             return { type: "text", text: visible };
           });
-          source += assistant([{ type: "thinking", thinking: "ignored" }, ...blocks]);
+          source += assistant(blocks);
         }
         await writeFile(join(sessionDir, name), source);
       }
@@ -67,7 +67,7 @@ test("an empty Pi history has no items, gaps or continuation cursor", async () =
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 
-test("Pi normalizes session history, excludes user prompts/thinking, reports malformed lines and bounds item count", async () => {
+test("Pi preserves user input positions while excluding raw prompt and thinking text", async () => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-transcript-test-");
   try {
     const entries = [
@@ -75,13 +75,17 @@ test("Pi normalizes session history, excludes user prompts/thinking, reports mal
       { type: "message", message: { role: "user", content: "private prompt" } },
       { type: "message", timestamp: "2026-11-07T12:00:00Z", message: { role: "assistant", content: [{ type: "thinking", thinking: "private thought" }, { type: "text", text: "检查测试" }, { type: "toolCall", id: "tool-call-a", name: "bash", arguments: { command: "bun test" } }] } },
       { type: "message", timestamp: "2026-11-07T12:00:01Z", message: { role: "toolResult", toolCallId: "tool-call-a", toolName: "bash", isError: true, content: [{ type: "text", text: "failed" }, { type: "text", text: "reason" }] } },
+      { type: "message", timestamp: "2026-11-07T12:00:02Z", message: { role: "user", content: [{ type: "text", text: "private prompt" }] } },
     ];
     await writeFile(join(sessionDir, "session.jsonl"), entries.map(entry => JSON.stringify(entry)).join("\n") + "\nmalformed\nnull\n42\n");
     const result = await piTranscript({ sessionDir, limit: 20 });
+    const inputDigest = new Bun.CryptoHasher("sha256").update("private prompt").digest("hex");
     expect(contents(result)).toEqual([
+      { at: "", kind: "user", inputDigest },
       { at: "2026-11-07T12:00:00Z", kind: "text", text: "检查测试" },
       { at: "2026-11-07T12:00:00Z", kind: "tool", callId: "tool-call-a", tool: "bash", args: '{"command":"bun test"}' },
       { at: "2026-11-07T12:00:01Z", kind: "result", callId: "tool-call-a", tool: "bash", text: "failed\nreason", error: true },
+      { at: "2026-11-07T12:00:02Z", kind: "user", inputDigest },
       { at: "", kind: "text", text: "[Pi transcript gap] malformed_record" },
     ]);
     expect(await piTranscript({ sessionDir, limit: 1 })).toEqual(result.slice(-1));
@@ -247,7 +251,7 @@ test("Pi legacy source suffix preserves a complete record exactly at its read bo
   const sessionDir = await mkdtemp("/tmp/chrona-pi-source-boundary-");
   try {
     const first = assistant("first complete boundary answer"), last = assistant("last answer");
-    const ignored = JSON.stringify({ type: "message", message: { role: "user", content: "" } }) + "\n";
+    const ignored = JSON.stringify({ type: "session", content: "" }) + "\n";
     const padding = "x".repeat(1024 * 1024 - Buffer.byteLength(first + ignored + last));
     const window = first + ignored.replace('"content":""', `"content":"${padding}"`) + last;
     expect(Buffer.byteLength(window)).toBe(1024 * 1024);

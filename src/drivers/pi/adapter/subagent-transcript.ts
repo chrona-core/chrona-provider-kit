@@ -338,7 +338,7 @@ export function attachPiSubagents(item: Call, projections: SubagentProjection[])
 
 export async function projectPiSubagents(items: ProviderTranscriptItem[], input: { sessionDir: string; limit: number; envelopeBytes?: number; live?: Live }): Promise<ProviderTranscriptItem[]> {
   const { sessionDir, limit, envelopeBytes, live } = input;
-  if (!live && !items.some(item => item.kind !== "text" && item.tool === "subagent")) return items;
+  if (!live && !items.some(item => (item.kind === "tool" || item.kind === "result") && item.tool === "subagent")) return items;
   const redact = displayRedactor(), readDetails = readResultDetails(sessionDir);
   const calls = new Map<string, SubagentProjection[]>(), results = new Map<Result, SubagentProjection[]>();
   const completions = new Map(items.flatMap(item => item.kind === "result" && item.subagent && item.callId === item.subagent.id ? [[item.subagent.id, item.subagent] as const] : []));
@@ -376,7 +376,7 @@ export async function projectPiSubagents(items: ProviderTranscriptItem[], input:
   for (const item of items) {
     const originalBytes = Buffer.byteLength(JSON.stringify(item)) + 1;
     let rows = [item], rowBytes = originalBytes;
-    if (item.kind !== "text" && item.callId) {
+    if ((item.kind === "tool" || item.kind === "result") && item.callId) {
       const launch = item.kind === "result" && item.subagent && launches.get(item.subagent.id);
       const children = launch && item.subagent ? [mergePiSubagentCompletion(launch, item.subagent)] : item.tool === "subagent" && !item.subagent ?
         (item.kind === "result" ? results.get(item) : resultsForCall(item.callId, settled, live, calls)) : undefined;

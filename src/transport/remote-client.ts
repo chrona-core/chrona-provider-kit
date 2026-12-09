@@ -68,7 +68,7 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     },
     async events(id: string, after: number, options?: { waitMs?: number; signal?: AbortSignal }) {
       const waitMs = options?.waitMs ?? 0;
-      const query = waitMs > 0 ? `afterSeq=${after}&waitMs=${waitMs}` : `afterSeq=${after}`;
+      const query = `afterSeq=${after}&transcript=2${waitMs > 0 ? `&waitMs=${waitMs}` : ""}`;
       const response = await request(`operations/${id}/events?${query}`, undefined, {
         timeoutMs: Math.max(5000, waitMs + 5000), signal: options?.signal,
       });

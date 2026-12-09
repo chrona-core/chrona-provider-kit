@@ -55,7 +55,7 @@ export const remoteOutcome = runtimeOutcomeSchema.strict();
 export const transcriptItem = runtimeTranscriptSchema.element;
 export const remoteEvent = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("transcript_item"), item: transcriptItem }).strict(),
-  z.object({ kind: z.literal("live_partial"), text: z.string() }).strict(),
+  z.object({ kind: z.literal("live_partial"), text: z.string(), thinking: z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal("live_tool"), callId: z.string().min(1).max(128), output: z.string().max(24_000).optional(),
     subagents: z.array(subagentProjectionSchema).max(300).optional() }).strict(),
   z.object({ kind: z.literal("tool_call"), callId, name: toolName, args: z.record(z.string(), z.json()), key: z.string().min(1).max(200), timeoutSeconds: z.number().int().min(1).max(86_430).optional() }).strict(),

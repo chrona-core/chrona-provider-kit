@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { hostname, platform } from "node:os";
@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { processCapability } from "@chrona/process";
 import { providerModelsV1 } from "@chrona/contracts/steward";
 import { z } from "zod";
-import type { AgentDriver, RemoteOutcome } from "../../driver";
+import type { AgentDriver, RemoteOutcome, RemoteRun } from "../../driver";
 import { ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
 import { codexRpc } from "./rpc";
@@ -17,7 +17,11 @@ const turn = z.object({ id: z.string(), status: z.enum(["completed", "interrupte
 const threadEvent = z.object({ threadId: z.string() });
 const turnEvent = threadEvent.extend({ turn });
 const deltaEvent = threadEvent.extend({ turnId: z.string(), itemId: z.string(), delta: z.string() });
-const itemEvent = threadEvent.extend({ turnId: z.string(), item: z.object({ type: z.string(), id: z.string(), text: z.string().optional() }) });
+const itemEvent = threadEvent.extend({ turnId: z.string(), item: z.object({ type: z.string(), id: z.string(), text: z.string().optional(),
+  content: z.unknown().optional(), summary: z.unknown().optional(),
+}) });
+const userContent = z.array(z.object({ type: z.string(), text: z.string().optional() }));
+const reasoningSummary = z.array(z.string());
 const effort = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const catalog = z.object({
   nextCursor: z.string().nullable(), data: z.array(z.object({
@@ -25,7 +29,10 @@ const catalog = z.object({
     defaultReasoningEffort: z.string(), supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string() })),
   })),
 });
-const textInput = (text: string) => [{ type: "text", text, text_elements: [] }];
+const turnInput = (text: string, images: RemoteRun["images"] = []) => [
+  { type: "text", text, text_elements: [] },
+  ...images.map(({ mime, base64 }) => ({ type: "image", url: `data:${mime};base64,${base64}` })),
+];
 const unsupported = async () => { throw new ProviderError("forbidden", "Codex does not accept Chrona tool results"); };
 function unavailable(error: string): Awaited<ReturnType<AgentDriver["startSession"]>> {
   const outcome: RemoteOutcome = { outcome: "unavailable", sessionId: null, error };
@@ -76,8 +83,8 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         : "Host restarted. Codex descendants are confirmed stopped; the previous turn outcome is unknown." };
     },
     async startSession(run, emit, beforeLaunch, restriction) {
-      if (restriction || run.beforeAgentStart || run.images?.length || run.tools.length) {
-        return unavailable("Codex supports text conversations without Chrona tools");
+      if (restriction || run.beforeAgentStart || run.tools.length) {
+        return unavailable("Codex conversations do not support Chrona tools");
       }
       if (contexts.has(run.contextKey)) return unavailable("Codex context is already running");
       contexts.add(run.contextKey);
@@ -89,6 +96,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
       let aborting = false;
       let partialId = "";
       let partial = "";
+      let summaryIndex = 0;
       const completed = Promise.withResolvers<z.infer<typeof turn>>();
       const deadline = run.deadline ? Date.parse(run.deadline) : Infinity;
       const cancelled = () => Date.now() >= deadline ? "timed_out" : "failed";
@@ -116,19 +124,36 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
           if (method === "turn/started" || method === "turn/completed") {
             const { turn: active } = turnEvent.parse(raw);
             if (associate(active.id) && method === "turn/completed") completed.resolve(active);
-          } else if (method === "item/agentMessage/delta") {
-            const event = deltaEvent.parse(raw);
+          } else if (method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta") {
+            const thinking = method === "item/reasoning/summaryTextDelta";
+            const event = deltaEvent.extend({ summaryIndex: z.number().int().nonnegative().default(0) }).parse(raw);
             if (!associate(event.turnId)) return;
-            partial = (partialId === event.itemId ? partial : "") + event.delta;
+            if (partialId !== event.itemId) partial = "";
+            else if (thinking && event.summaryIndex !== summaryIndex) partial += "\n\n";
             partialId = event.itemId;
-            emit({ kind: "live_partial", text: partial });
+            summaryIndex = event.summaryIndex;
+            partial += event.delta;
+            emit({ kind: "live_partial", text: partial, ...(thinking ? { thinking: true } : {}) });
           } else if (method === "item/completed") {
             const { item, turnId: id } = itemEvent.parse(raw);
-            if (!associate(id) || item.type !== "agentMessage" || item.text === undefined) return;
-            emit({ kind: "transcript_item", item: { id: `codex:${item.id}`, kind: "text", text: item.text, at: new Date().toISOString() } });
+            if (!associate(id)) return;
+            const identity = `codex:${item.id}`;
+            const at = new Date().toISOString();
+            if (item.type === "userMessage") {
+              const content = userContent.safeParse(item.content).data;
+              const text = content?.filter(part => part.type === "text").map(part => part.text ?? "").join("\n");
+              if (text) emit({ kind: "transcript_item", item: { id: identity, kind: "user", at, inputDigest: createHash("sha256").update(text).digest("hex") } });
+              return;
+            }
             if (partialId === item.id) {
               partialId = partial = "";
               emit({ kind: "live_partial", text: "" });
+            }
+            if (item.type === "reasoning") {
+              const summary = reasoningSummary.safeParse(item.summary).data?.join("\n\n");
+              if (summary?.trim()) emit({ kind: "transcript_item", item: { id: identity, messageId: identity, kind: "text", at, text: summary, thinking: true } });
+            } else if (item.type === "agentMessage" && item.text !== undefined) {
+              emit({ kind: "transcript_item", item: { id: identity, messageId: identity, kind: "text", text: item.text, at } });
             }
           }
         });
@@ -148,7 +173,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         sessionId = id;
         if (aborting) throw new Error("Codex turn cancelled before start");
         const selectedEffort = effort.optional().parse(run.providerOptions?.thinking);
-        const result = z.object({ turn }).parse(await rpc.request("turn/start", { threadId: id, input: textInput(run.prompt), effort: selectedEffort }));
+        const result = z.object({ turn }).parse(await rpc.request("turn/start", { threadId: id, input: turnInput(run.prompt, run.images), effort: selectedEffort }));
         if (!associate(result.turn.id)) throw new Error("Codex started an unexpected turn");
         return { threadId: id, turnId: result.turn.id };
       })();
@@ -169,7 +194,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         async inject(message) {
           const { threadId, turnId } = await ready;
           if (aborting) throw new ProviderError("conflict", "Codex turn is stopping");
-          await rpc.request("turn/steer", { threadId, expectedTurnId: turnId, input: textInput(message) });
+          await rpc.request("turn/steer", { threadId, expectedTurnId: turnId, input: turnInput(message) });
         },
         async abort() {
           if (aborting) return;
