@@ -25,7 +25,9 @@ export type PiProviderOptions = {
   nativeTimeoutMs?: number;
   /** Internal callback after Pi confirms the execution session, before prompting. */
   onSessionIdentified?: (sessionId: string) => void;
-  /** Trusted launcher; closed must reject if its owned process tree cannot be proven stopped. */
+  /** Persist the original process identity before a new Run leases that process. */
+  onSessionReuse?: (launchRunId: string) => void;
+  /** Trusted launcher; closed must reject when stop within the native supervision scope is unconfirmed. */
   launch?: (input: PiProcessInput) => PiProcess;
   /** Absolute guardian resource path supplied by the trusted host. */
   processHelper?: string;

@@ -23,8 +23,10 @@ export interface ProviderDriver {
   health(): Promise<RemoteHealth>;
   listModels(cursor?: string): Promise<Json>;
   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
+  stopIdle?(operationId: string, launchOperationId: string): Promise<void>;
+  closeIdle?(): Promise<void>;
   restrictedConversationVersion?(fresh?: boolean): Promise<string | null>;
-  startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: () => void,
+  startSession(input: RemoteRun, emit: (event: Exclude<RemoteEvent, { kind: "settled" }>) => void, beforeLaunch: (launchOperationId?: string) => void,
     restriction?: { piVersion: string }): Promise<AgentSession>;
 }
 

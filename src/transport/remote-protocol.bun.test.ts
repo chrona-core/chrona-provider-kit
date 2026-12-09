@@ -17,6 +17,7 @@ test("remote event frames round-trip each event kind over JSON", () => {
         { kind: "tool_call", callId, name: "m_fixture_read", args: { value }, key: callId, timeoutSeconds },
         { kind: "before_agent_start", callId },
         { kind: "settled", outcome: { outcome: "failed", sessionId: callId, error: text } },
+        { kind: "settled", outcome: { outcome: "finished", sessionId: callId, error: null, stopEvidence: "provider_idle" } },
       ];
       for (const event of events) {
         const frame = { seq, event };
@@ -34,7 +35,7 @@ test("remote event frames reject invalid sequences and unknown event kinds", () 
   }));
   expect(eventFrame.safeParse({ seq: 1, event: { kind: "before_agent_start" } }).success).toBe(false);
   expect(eventFrame.safeParse({ seq: 1, event: { kind: "settled", outcome: {
-    outcome: "finished", sessionId: null, error: null, stopEvidence: "provider_idle",
+    outcome: "finished", sessionId: null, error: null, stopEvidence: "unverified",
   } } }).success).toBe(false);
 });
 

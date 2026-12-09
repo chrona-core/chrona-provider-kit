@@ -1,10 +1,13 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPiProvider, createPiSessions } from "./pi-provider";
 import { launchPiProcess } from "./pi-process";
 import type { ProviderRunInput } from "@chrona/contracts/steward";
+import { buildProcessHelper } from "../../../../../Chrona/packages/process/scripts/build-helper";
+
+const darwin = process.platform === "darwin";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -13,8 +16,8 @@ afterEach(async () => {
 
 /** Every executable is synthetic; no installed Pi, credentials, model or QQ. */
 async function fixture(mode = "normal") {
-  const cwd = await mkdtemp(join(tmpdir(), "chrona-pi-lifecycle-"));
-  const agentDir = await mkdtemp(join(tmpdir(), "chrona-pi-private-"));
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "chrona-pi-lifecycle-")));
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "chrona-pi-private-")));
   directories.push(cwd, agentDir);
   const command = join(cwd, "fake-pi"), extension = join(cwd, "bridge.ts"), web = join(cwd, "web.ts");
   await writeFile(extension, ""); await writeFile(web, "");
@@ -34,7 +37,7 @@ if(mode==='bound-tools'&&process.env.CHRONA_TOOL_CHANNEL){
  await tools.ready;
 }
 if(process.argv.includes('--version')){if(mode==='slow-version')await Bun.sleep(90);console.log(mode==='bad-version'?'9.9.9':mode==='version-1.3'?'1.3.0':mode==='version-1.4'?'1.4.0':mode==='version-1.5.2'?'1.5.2':'0.85.0');process.exit(0)}
-writeFileSync('launch.json',JSON.stringify({args:process.argv.slice(2),agentDir:process.env.PI_CODING_AGENT_DIR}));
+writeFileSync('launch.json',JSON.stringify({args:process.argv.slice(2),agentDir:process.env.PI_CODING_AGENT_DIR,pid:process.pid}));
 let streaming=false,compacting=false,queued=0,cycle=0,delayedState=false;
 const emit=x=>process.stdout.write(JSON.stringify(x)+'\\n');
 const reply=(c,data={})=>emit({id:c.id,type:'response',command:c.type,success:true,data});
@@ -48,6 +51,22 @@ function run(){
   tools.send({id:'current',binding,request});previousBinding=binding;
  }
  if(mode==='tool-hang'){emit({type:'tool_execution_start',toolName:'bash'});return;}
+ if(mode.startsWith('async-subagents')&&cycle===1){
+  for(const asyncId of ['one','two']) emit({type:'tool_execution_end',toolName:'subagent',result:{details:{mode:'single',asyncId}},isError:false});
+  end();
+  if(mode==='async-subagents-wait')return;
+  setTimeout(()=>{
+   streaming=true;cycle++;emit({type:'agent_start'});
+   emit({type:'message_start',message:{customType:'subagent_supervisor_request'}});
+   end();
+  },40);
+  setTimeout(()=>{
+   streaming=true;cycle++;emit({type:'agent_start'});
+   emit({type:'message_start',message:{customType:'subagent-notify',details:{runs:[{runId:'one'},{runId:'two'}]}}});
+   end();
+  },80);
+  return;
+ }
  if(['queued','clear-error','clear-hang'].includes(mode))return;
  if(mode.startsWith('ui-')){emit({type:'extension_ui_request',id:'fixture-ui',method:mode.slice(3),title:'Fixture only'});return;}
  setTimeout(()=>{
@@ -75,7 +94,23 @@ process.stdin.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\\n
   const commands=mode==='unexpected-command'?[{name:'foreign',source:'extension',path:'/not-approved.ts'}]:mode==='trusted-command'?[{name:'websearch',source:'extension',sourceInfo:{path:${JSON.stringify(web)}}}]:mode==='trusted-command-legacy'?[{name:'websearch',source:'extension',path:${JSON.stringify(web)}}]:[];
   reply(c,{commands});
  }
- if(c.type==='prompt'){reply(c);if(streaming&&c.streamingBehavior)queued++;else run();}
+ if(c.type==='prompt'){
+  if(mode==='extension-wake'&&cycle===1){
+   // An extension starts a turn after the warm lease's idle snapshot.
+   streaming=true;cycle++;emit({type:'agent_start'});
+   if(c.streamingBehavior!=='followUp'){
+    emit({id:c.id,type:'response',command:c.type,success:false,error:"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."});
+    continue;
+   }
+   queued++;reply(c,{disposition:'queued'});
+   setTimeout(()=>{
+    streaming=false;emit({type:'agent_end'});mark('settled-extension');
+    queued--;run();
+   },30);
+   continue;
+  }
+  reply(c);if(streaming&&c.streamingBehavior)queued++;else run();
+ }
  if(c.type==='follow_up'||c.type==='steer'){queued++;reply(c);}
  if(c.type==='clear_queue'){
   if(mode==='clear-hang')continue;
@@ -103,7 +138,7 @@ test.each(["settled-gap", "recovery-gap", "retry-gap"])("waits for session settl
   expect(await f.marked("settled-1")).toBe(true);
   if (mode !== "settled-gap") expect(await f.marked("recovered")).toBe(true);
 });
-test("reuses an idle Pi CLI and binds only the current Run's tool callback", async () => {
+test.skipIf(darwin)("reuses an idle Pi CLI and binds only the current Run's tool callback", async () => {
   const f = await fixture("bound-tools");
   await mkdir(f.input.sessionDir);
   await writeFile(join(f.input.sessionDir, "fixture.jsonl"), JSON.stringify({ type: "session", id: "fixture-session", cwd: f.cwd }) + "\n");
@@ -130,6 +165,99 @@ test("reuses an idle Pi CLI and binds only the current Run's tool callback", asy
     expect(calls).toEqual(["first", "second"]);
     expect(await f.marked("stale-authorized")).toBe(false);
     expect(await f.marked("last-write")).toBe(false);
+  } finally { await sessions.close(); }
+});
+
+test.skipIf(darwin)("[PKIT-015] the same Pi process handles a native async wake and the next prompt", async () => {
+  const f = await fixture("async-subagents"), sessions = createPiSessions();
+  await mkdir(f.input.sessionDir);
+  await writeFile(join(f.input.sessionDir, "fixture.jsonl"), JSON.stringify({ type: "session", id: "fixture-session", cwd: f.cwd }) + "\n");
+  const readPid = async () => JSON.parse(await readFile(join(f.cwd, "launch.json"), "utf8")).pid as number;
+  const provider = sessions.createProvider(f.options);
+  try {
+    const handle = provider.start(f.input);
+    await until(() => f.marked("settled-1"));
+    const pid = await readPid();
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    const first = await handle.done;
+    expect(first).toMatchObject({ outcome: "finished", stopEvidence: "provider_idle" });
+    expect(await f.marked("settled-3")).toBe(true);
+    const next = await provider.start({ ...f.input, runId: "follow-up", sessionId: first.sessionId }).done;
+    expect(next).toMatchObject({ outcome: "finished", sessionId: first.sessionId, stopEvidence: "provider_idle" });
+    expect(await f.marked("settled-4")).toBe(true);
+    expect(await readPid()).toBe(pid);
+    expect(() => process.kill(pid, 0)).not.toThrow();
+  } finally { await sessions.close(); }
+});
+
+test("[PKIT-017] explicit cancellation closes Pi while it is waiting for a native async subagent", async () => {
+  const f = await fixture("async-subagents-wait"), sessions = createPiSessions();
+  try {
+    const handle = sessions.createProvider(f.options).start(f.input);
+    await until(() => f.marked("settled-1"));
+    await handle.abort();
+    expect(await handle.done).toMatchObject({ outcome: "failed" });
+    expect(await f.marked("last-write")).toBe(true);
+  } finally { await sessions.close(); }
+});
+
+test.skipIf(darwin)("[PKIT-016] local and remote session pools close a Pi process after the idle grace period", async () => {
+  const f = await fixture(), sessions = createPiSessions();
+  const schedule = globalThis.setTimeout;
+  const accelerated = Object.assign((...args: Parameters<typeof setTimeout>) => {
+    const [callback, delay, ...values] = args;
+    return schedule(callback, delay === 120_000 ? 30 : delay, ...values);
+  }, schedule);
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(accelerated);
+  try {
+    expect(await sessions.createProvider(f.options).start(f.input).done).toMatchObject({ outcome: "finished", stopEvidence: "provider_idle" });
+    expect(await f.marked("last-write")).toBe(false);
+    const { pid } = JSON.parse(await readFile(join(f.cwd, "launch.json"), "utf8")) as { pid: number };
+    await until(async () => {
+      try { process.kill(pid, 0); return false; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+    });
+  } finally { timer.mockRestore(); await sessions.close(); }
+});
+
+test.skipIf(darwin)("a prompt on a reused Pi session runs after an extension wake", async () => {
+  const f = await fixture("extension-wake");
+  await mkdir(f.input.sessionDir);
+  await writeFile(join(f.input.sessionDir, "fixture.jsonl"), JSON.stringify({ type: "session", id: "fixture-session", cwd: f.cwd }) + "\n");
+  const sessions = createPiSessions();
+  const provider = sessions.createProvider(f.options);
+  try {
+    const first = await provider.start(f.input).done;
+    expect(first).toMatchObject({ outcome: "finished", stopEvidence: "provider_idle" });
+    const second = await provider.start({ ...f.input, runId: "second", sessionId: first.sessionId, prompt: "User follow-up" }).done;
+    expect(second).toMatchObject({ outcome: "finished", stopEvidence: "provider_idle" });
+    expect(await f.marked("settled-extension")).toBe(true);
+    expect(await f.marked("settled-3")).toBe(true);
+    expect((await f.commands()).filter(c => c.type === "prompt")).toEqual([
+      expect.objectContaining({ message: f.input.prompt }),
+      expect.objectContaining({ message: "User follow-up", streamingBehavior: "followUp" }),
+    ]);
+  } finally { await sessions.close(); }
+});
+
+test.skipIf(!darwin)("[PKIT-015] [PKIT-016] macOS Pi settles after native stop and resumes from disk in a new process", async () => {
+  const f = await fixture();
+  await mkdir(f.input.sessionDir);
+  await writeFile(join(f.input.sessionDir, "fixture.jsonl"), JSON.stringify({ type: "session", id: "fixture-session", cwd: f.cwd }) + "\n");
+  const sessions = createPiSessions();
+  const provider = sessions.createProvider({ ...f.options, processHelper: buildProcessHelper(join(f.cwd, "guardian")) });
+  const readPid = async () => JSON.parse(await readFile(join(f.cwd, "launch.json"), "utf8")).pid as number;
+  try {
+    const first = await provider.start(f.input).done;
+    expect(first).toEqual({ outcome: "finished", sessionId: "fixture-session", error: null });
+    const firstPid = await readPid();
+    expect(() => process.kill(firstPid, 0)).toThrow();
+    expect(await sessions.stopIdle(f.input.runId)).toBe(false);
+    const second = await provider.start({ ...f.input, runId: "resume", sessionId: first.sessionId }).done;
+    expect(second).toEqual(first);
+    const secondPid = await readPid();
+    expect(secondPid).not.toBe(firstPid);
+    expect(() => process.kill(secondPid, 0)).toThrow();
   } finally { await sessions.close(); }
 });
 

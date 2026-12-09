@@ -17,16 +17,22 @@ type RecordValue = Record<string, unknown>;
 type Session = {
   child: PiProcess;
   tools?: LoopbackChannel;
-  id: string | null;
+  poolKey?: string;
   key: string;
+  launchRunId: string;
   parkedRunId?: string;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  stopping?: boolean;
   resources?: RecordValue;
   stats?: RecordValue;
   owner?: PiRun;
 };
 type Sessions = Map<string, Session>;
-function discard(sessions: Sessions, session: Session) {
-  if (session.id && sessions.get(session.id) === session) sessions.delete(session.id);
+const PARKED_SESSION_MS = 120_000;
+const sessionKey = (directory: string, id: string) => JSON.stringify([resolve(directory), id]);
+function discard(session: Session) {
+  clearTimeout(session.idleTimer);
+  session.stopping = true;
   session.child.kill("SIGKILL");
 }
 const object = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
@@ -96,6 +102,9 @@ class PiRun {
   private liveText = "";
   private liveAt = "";
   private sessionSettled = false;
+  private awaitingInitialPrompt = true;
+  private readonly asyncSubagents = new Map<string, number>();
+  private subagentTimer?: ReturnType<typeof setTimeout>;
   private retrying = false;
   private checking = false;
   private nativeInFlight = 0;
@@ -119,7 +128,8 @@ class PiRun {
   constructor(private input: ProviderRunInput, private idleMs?: number, private nativeTimeoutMs = 30_000, private sessions?: Sessions) {
     this.sessionId = input.sessionId;
     this.resumeSessionId = input.sessionId;
-    if (input.providerOptions?.chronaRestrictedDelegation === true) this.reusable = false;
+    // macOS needs a live group stop before settlement because it has no durable stop receipt for a parked session.
+    if (process.platform === "darwin" || input.providerOptions?.chronaRestrictedDelegation === true) this.reusable = false;
   }
   /** Idle cancellation is opt-in; silent model turns have no implicit Run time limit. */
   private touch(event?: RecordValue) {
@@ -132,7 +142,7 @@ class PiRun {
     if (this.inactive() || idleMs === undefined) return;
     this.idle = setTimeout(() => {
       // Long tool runs and open user questions are progress the RPC stream does not show.
-      if (this.runningTools > 0 || this.events?.waiting) { this.touch(); return; }
+      if (this.runningTools > 0 || this.asyncSubagents.size > 0 || this.events?.waiting) { this.touch(); return; }
       void this.abortWith("timed_out", `Pi produced no output for ${Math.round(idleMs / 1000)}s`).catch(() => {});
     }, idleMs);
   }
@@ -143,6 +153,7 @@ class PiRun {
   private finalize() {
     if (this.settled) return;
     this.settled = true;
+    clearTimeout(this.subagentTimer);
     this.clearLiveReply();
     clearTimeout(this.timer); clearTimeout(this.poll); clearTimeout(this.killTimer); clearTimeout(this.idle);
     for (const request of this.pending.values()) request.reject(new Error("Pi run ended"));
@@ -160,6 +171,7 @@ class PiRun {
   private unconfirmedClosure(error: unknown) {
     if (this.settled) return;
     this.settled = true;
+    clearTimeout(this.subagentTimer);
     this.clearLiveReply();
     void this.toolChannel?.close();
     clearTimeout(this.timer); clearTimeout(this.poll); clearTimeout(this.killTimer); clearTimeout(this.idle);
@@ -198,7 +210,7 @@ class PiRun {
       });
     });
   }
-  private readyToCheck() { return this.sessionSettled && !this.retrying; }
+  private readyToCheck() { return !this.awaitingInitialPrompt && this.sessionSettled && !this.retrying && this.asyncSubagents.size === 0; }
   private isComplete(version: number, state: RecordValue) {
     return version === this.epoch && this.readyToCheck() && !this.streaming && !this.events?.waiting && state.isStreaming === false && state.isCompacting !== true && state.pendingMessageCount === 0 && ![...this.pending.keys()].some(id => !id.startsWith("inspect:")) && this.nativeInFlight === 0;
   }
@@ -237,13 +249,17 @@ class PiRun {
     }
     if (this.settled) return;
     if (version !== this.epoch || this.killTimer) { this.closeChild(); return; }
-    const old = sessions.get(id);
-    if (old) discard(sessions, old);
-    session.id = id;
+    const key = sessionKey(this.input.sessionDir, id);
+    const old = sessions.get(key);
+    if (old) discard(old);
+    session.poolKey = key;
     session.parkedRunId = this.input.runId;
     session.owner = undefined;
-    sessions.set(id, session);
-    if (sessions.size > 16) discard(sessions, sessions.values().next().value!);
+    sessions.set(key, session);
+    session.idleTimer = setTimeout(() => discard(session), PARKED_SESSION_MS);
+    session.idleTimer.unref();
+    const reusable = [...sessions.values()].filter(value => !value.stopping);
+    if (reusable.length > 16) discard(reusable[0]!);
     this.closing.stopEvidence = "provider_idle";
     this.finalize();
   }
@@ -364,6 +380,32 @@ class PiRun {
     this.touch(event);
     this.events?.receive(event);
   }
+  private trackSubagents(event: RecordValue) {
+    if (event.type === "tool_execution_end" && event.toolName === "subagent" && !event.isError && event.parentToolCallId === undefined) {
+      const { mode, asyncId, deadlineAt, timeoutMs } = object(object(event.result).details);
+      if (mode === "management" || typeof asyncId !== "string" || this.asyncSubagents.has(asyncId)) return;
+      const timeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? timeoutMs : 30 * 60_000;
+      const deadline = typeof deadlineAt === "number" && Number.isFinite(deadlineAt) ? deadlineAt : Date.now() + timeout;
+      this.asyncSubagents.set(asyncId, deadline + 30_000);
+    } else if (event.type === "message_start") {
+      const message = object(event.message);
+      if (message.customType !== "subagent-notify") return;
+      const runs = object(message.details).runs;
+      if (!Array.isArray(runs)) return;
+      for (const result of runs.map(object)) {
+        for (const id of [result.runId, result.id]) if (typeof id === "string") this.asyncSubagents.delete(id);
+      }
+    } else return;
+    clearTimeout(this.subagentTimer);
+    if (this.asyncSubagents.size) {
+      const delay = Math.max(1, Math.min(2 ** 31 - 1, Math.min(...this.asyncSubagents.values()) - Date.now()));
+      this.subagentTimer = setTimeout(() => {
+        void this.abortWith("timed_out", "Pi subagent completion was not received before its deadline").catch(error => {
+          console.error(JSON.stringify({ component: "pi", event: "subagent_timeout_stop_failed", error: this.redact(String(error)) }));
+        });
+      }, delay);
+    } else if (this.readyToCheck()) this.pollEnd(0);
+  }
   private receive(value: unknown) {
     const event = object(value);
     if (event.type === "response" && typeof event.id === "string" && event.id.startsWith("inspect:")) {
@@ -371,6 +413,7 @@ class PiRun {
       return;
     }
     this.observe(event);
+    this.trackSubagents(event);
     switch (event.type) {
       case "response": this.response(event); break;
       case "agent_start": this.clearLiveReply(); this.streaming = true; this.sessionSettled = false; this.modelError = null; this.epoch++; break;
@@ -389,6 +432,7 @@ class PiRun {
     this.child = session.child;
     this.toolChannel = session.tools;
     if (session.tools) this.secrets.push(session.tools.token);
+    clearTimeout(session.idleTimer);
     session.parkedRunId = undefined;
     session.owner = this;
   }
@@ -396,7 +440,7 @@ class PiRun {
     const { child } = session;
     const fail = (message: string) => {
       const run = session.owner;
-      if (!run && sessions) discard(sessions, session);
+      if (!run && sessions) discard(session);
       else if (run?.closing) run.closeChild();
       else run?.stop("failed", message);
     };
@@ -412,7 +456,8 @@ class PiRun {
       else if (["agent_start", "compaction_start", "extension_ui_request"].includes(String(object(value).type))) fail("Unexpected work in idle Pi session");
     }, fail));
     const close = () => {
-      if (session.id && sessions?.get(session.id) === session) sessions.delete(session.id);
+      clearTimeout(session.idleTimer);
+      if (session.poolKey && sessions?.get(session.poolKey) === session) sessions.delete(session.poolKey);
       void session.tools?.close();
     };
     void child.closed.then(() => { close(); session.owner?.finalize(); }, error => {
@@ -454,7 +499,12 @@ class PiRun {
     })();
     try {
       await this.resourcesReady;
-      await this.submitPrompt({ message: this.input.prompt, images: imagesFor(this.input.images) });
+      // An extension can start a turn between leases or during prompt preflight.
+      await this.submitPrompt({ message: this.input.prompt, images: imagesFor(this.input.images),
+        ...(warm ? { streamingBehavior: "followUp" } : {}) });
+      // Settlement from an extension turn cannot complete this Run before its prompt is accepted.
+      this.awaitingInitialPrompt = false;
+      if (this.readyToCheck()) this.pollEnd(0);
     } catch (error) { if (!this.inactive()) this.stop("failed", error instanceof Error ? error.message : "Pi prompt failed"); }
   }
   private async prepare(config: PiLaunchConfig) {
@@ -470,18 +520,20 @@ class PiRun {
       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
       const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
-        config.options.executionMode, browser, resolve(this.input.cwd), args, this.input.resources, this.input.content ?? [], Boolean(this.input.beforeAgentStart), this.toolDefinitions()]);
+        config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources, this.input.content ?? [], Boolean(this.input.beforeAgentStart), this.toolDefinitions()]);
       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
-      const warm = this.resumeSessionId && this.sessions?.get(this.resumeSessionId);
-      if (warm && this.sessions) {
-        if (!restricted && warm.key === key && (!warm.tools || warm.tools.connected())) {
-          this.sessions.delete(this.resumeSessionId!);
+      const warmKey = this.resumeSessionId === null ? null : sessionKey(this.input.sessionDir, this.resumeSessionId);
+      const warm = warmKey === null ? undefined : this.sessions?.get(warmKey);
+      if (warm && this.sessions && warmKey !== null) {
+        if (!restricted && !warm.stopping && warm.key === key && (!warm.tools || warm.tools.connected())) {
+          config.options.onSessionReuse?.(warm.launchRunId);
+          this.sessions.delete(warmKey);
           this.attach(warm);
           this.touch();
           void this.prompt(config, true);
           return;
         }
-        discard(this.sessions, warm);
+        discard(warm);
         await warm.child.closed;
         if (this.inactive()) return;
       }
@@ -496,7 +548,7 @@ class PiRun {
       const child = (config.options.launch ?? launchPiProcess)({ file: config.command,
         args: piArguments(config, this.input, this.input.systemPrompt, browser), cwd: resolve(this.input.cwd), helperPath: config.options.processHelper,
         env: { ...piEnvironment(config), ...(this.toolChannel ? { CHRONA_TOOL_CHANNEL: this.toolChannel.endpoint, CHRONA_TOOL_CHANNEL_TOKEN: this.toolChannel.token } : {}), ...(browser ? { CHRONA_BROWSER: browser } : {}) } });
-      session = { child, key, id: this.resumeSessionId, tools: this.toolChannel };
+      session = { child, key, tools: this.toolChannel, launchRunId: this.input.runId };
       this.attach(session);
       PiRun.listen(session, this.sessions);
       this.touch();
@@ -643,7 +695,7 @@ class PiRun {
     await this.abortWith("failed");
     const session = this.session;
     if (session?.parkedRunId === this.input.runId && this.sessions) {
-      discard(this.sessions, session);
+      discard(session);
       await session.child.closed;
     }
   }
@@ -654,9 +706,16 @@ export function createPiSessions() {
   const sessions: Sessions = new Map();
   return {
     createProvider: (options: PiProviderOptions) => createPiProvider(options, sessions),
+    async stopIdle(runId: string) {
+      const session = [...sessions.values()].find(value => value.parkedRunId === runId);
+      if (!session) return false;
+      discard(session);
+      await session.child.closed;
+      return true;
+    },
     async close() {
       const idle = [...sessions.values()];
-      for (const session of idle) discard(sessions, session);
+      for (const session of idle) discard(session);
       await Promise.all(idle.map(session => session.child.closed));
     },
   };

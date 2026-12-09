@@ -1,5 +1,8 @@
 import { redactSensitiveText } from "@chrona/logging/redaction";
 
+/** Leave room below the 256 KiB module result bound, including cursors and gaps. */
+export const PI_TRANSCRIPT_MAX_BYTES = 192 * 1024;
+
 const clip = (text: string, max: number) => text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
 export function transcriptRedactor() {
   const values = Object.entries(process.env).filter(([key, value]) => /(KEY|TOKEN|SECRET|PASSWORD)/i.test(key) && value && value.length >= 8).map(([, value]) => value!);

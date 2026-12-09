@@ -1,6 +1,6 @@
 import { lstat, mkdir, open, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { processCapability, ProcessSupervisionUnavailableError, requireDescendantStop, readStopReceipt, spawnSupervised } from "@chrona/process";
+import { requireSupervisedStop, readStopReceipt, spawnSupervised } from "@chrona/process";
 import { digestOf } from "../shell/operations";
 import { operationId, sha256 } from "./remote-protocol";
 
@@ -24,18 +24,10 @@ export function localProcessLauncher(receipts: string, operation: string) {
   const generation = digestOf(operationId.parse(operation));
   const stopReceipt = { generation, path: join(receipts, `${generation}.json`) };
   return {
-    launch(file: string, args: string[], options: Parameters<typeof spawnSupervised>[2]) {
-      const capability = processCapability({ helperPath: options?.helperPath });
-      if (!capability.available) throw new ProcessSupervisionUnavailableError(capability.reason ?? "Native process guardian unavailable");
-      const task = spawnSupervised(file, args, { ...options, ...(process.platform === "linux" ? { stopReceipt } : {}) });
-      const checkExit = capability.scope === "descendants"
-        ? requireDescendantStop
-        : (exit: Awaited<typeof task.exited>) => {
-            if (exit.stop.state !== "stopped") throw new Error(`Process group stop unknown: ${exit.stop.reason}`);
-            return exit;
-          };
+    launch(file: string, args: string[], options: Parameters<typeof spawnSupervised>[2], durable = true) {
+      const task = spawnSupervised(file, args, { ...options, ...(durable && process.platform === "linux" ? { stopReceipt } : {}) });
       return { stdin: task.process.stdin, stdout: task.process.stdout, stderr: task.process.stderr,
-        closed: task.exited.then(checkExit).then(({ code, signal }) => ({ code, signal })),
+        closed: task.exited.then(exit => requireSupervisedStop(exit)).then(({ code, signal }) => ({ code, signal })),
         kill: () => task.stop() };
     },
     async reconcile() {

@@ -3,13 +3,14 @@ import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";
 import type { PreviewRequest } from "./preview-bridge";
-import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type restrictedLaunch, type remoteRun, type toolResultInput } from "./remote-protocol";
+import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type RemoteDriver, type restrictedLaunch, type remoteRun, type toolResultInput } from "./remote-protocol";
 
-export function createRemoteClient(endpoint: string, token: string, transport = fetch) {
+export function createRemoteClient(endpoint: string, token: string, transport = fetch, driver: RemoteDriver = "pi") {
+  const base = `${endpoint}${driver === "pi" ? "" : `/${driver}`}/v1`;
   async function request(path: string, payload?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) {
     const timeout = AbortSignal.timeout(options?.timeoutMs ?? 5000);
     const signal = options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
-    const response = await transport(`${endpoint}/v1/${path}`, {
+    const response = await transport(`${base}/${path}`, {
       method: payload === undefined ? "GET" : "POST", redirect: "error", signal,
       headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
         ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1" } : {}) },
@@ -39,7 +40,7 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     async preview({ action, path, baseDir, revision, range }: PreviewRequest, signal: AbortSignal) {
       const query = new URLSearchParams({ path, ...(baseDir && { baseDir }), ...(revision && { revision }), ...(action === "list" && { list: "1" }) });
       try {
-        return await transport(`${endpoint}/v1/preview${action === "content" ? "/content" : ""}?${query}`, {
+        return await transport(`${base}/preview${action === "content" ? "/content" : ""}?${query}`, {
           signal, redirect: "error", headers: { Authorization: `Bearer ${token}`, ...(range && { Range: range }) },
         });
       } catch (error) {

@@ -4,7 +4,8 @@ import { hostname, platform } from "node:os";
 import { createPiSessions } from "./adapter/index";
 import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
 import { piTranscriptPage } from "./adapter/pi-transcript";
-import { createPiToolProgress, projectPiSubagents } from "./adapter/subagent-transcript";
+import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
+import type { SubagentProjection } from "@chrona/contracts/steward";
 import { findPiSessionFile } from "./adapter/pi-session-resume";
 import { piModelCatalog } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";
@@ -41,12 +42,13 @@ async function scanCompleteTranscript(sessionDir: string, file: string, seen: Se
 type RemotePi = { workspace: string; receipts: string; options: PiProviderOptions };
 export function createPiDriver(): LocalProviderDriver<PiProviderOptions>;
 export function createPiDriver(remote: RemotePi): AgentDriver;
-export function createPiDriver(remote?: RemotePi) {
+export function createPiDriver(remote?: RemotePi): LocalProviderDriver<PiProviderOptions> | AgentDriver {
   return remote ? createRemotePiDriver(remote) : createPiSessions();
 }
 
 function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
   const provider = createPiProvider(options);
+  const sessions = createPiSessions();
   const config = piLaunchConfig(options);
   const contexts = new Set<string>();
   return {
@@ -58,6 +60,13 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
       return modernPi(config.version) && await inspectPiLaunch(config, !fresh) === null ? config.version : null;
     },
     listModels: cursor => piModelCatalog(options, cursor),
+    closeIdle: () => sessions.close(),
+    async stopIdle(id, launchId) {
+      if (await sessions.stopIdle(id)) return;
+      if (await localProcessLauncher(receipts, launchId).reconcile() !== "stopped") {
+        throw new ProviderError("unknown", "Idle Pi process stop is unconfirmed");
+      }
+    },
     async recoverStop(id) {
       const evidence = await localProcessLauncher(receipts, id).reconcile();
       if (!evidence) return null;
@@ -80,7 +89,8 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const cwd = run.cwd ?? context.cwd;
         const launcher = localProcessLauncher(receipts, run.operationId);
         let sessionId = run.sessionId;
-        const backend = createPiProvider({ ...options, onSessionIdentified: id => { sessionId = id; }, launch: input => {
+        const backend = sessions.createProvider({ ...options,
+          onSessionIdentified: id => { sessionId = id; }, onSessionReuse: beforeLaunch, launch: input => {
           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
           beforeLaunch();
           return launcher.launch(input.file, input.args, { cwd: input.cwd, env: input.env, timeoutMs: input.timeoutMs, helperPath: input.helperPath });
@@ -92,6 +102,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         let partial = "";
         const progress = createPiToolProgress();
         const subagentCalls = new Map<string, Extract<Awaited<ReturnType<typeof piTranscriptPage>>['items'][number], { kind: 'tool' }>>();
+        const asyncLaunches = new Map<string, SubagentProjection>();
         let mirroring: Promise<void> = Promise.resolve();
         function mirror(includeLive = false) {
           mirroring = mirroring.then(async () => {
@@ -100,10 +111,24 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
               if (item.kind === "tool" && item.tool === "subagent" && item.callId) {
                 subagentCalls.set(item.callId, item);
               } else if (item.kind === "result" && item.tool === "subagent" && item.callId) {
+                if (item.subagent) {
+                  const launch = asyncLaunches.get(item.subagent.id);
+                  if (item.subagent.status !== "waiting") asyncLaunches.delete(item.subagent.id);
+                  emit({ kind: "transcript_item", item: launch ? { ...item, subagent: mergePiSubagentCompletion(launch, item.subagent) } : item });
+                  return;
+                }
                 const call = subagentCalls.get(item.callId);
                 subagentCalls.delete(item.callId);
                 const projected = await projectPiSubagents(call ? [call, item] : [item], { sessionDir, limit: 300, live: progress });
-                for (const child of projected) if (child.kind === "result") emit({ kind: "transcript_item", item: child });
+                for (const child of projected) {
+                  if (child.kind !== "result") continue;
+                  const projection = child.subagent;
+                  if (projection?.status === "running" && !projection.batchId && projection.id !== item.callId) {
+                    asyncLaunches.set(projection.id, projection);
+                    if (asyncLaunches.size > 300) asyncLaunches.delete(asyncLaunches.keys().next().value!);
+                  }
+                  emit({ kind: "transcript_item", item: child });
+                }
                 return;
               }
               emit({ kind: "transcript_item", item });
@@ -159,8 +184,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
             } finally { pending.delete(callId); }
           },
         });
-        const done = handle.done.then(async ({ stopEvidence, ...outcome }) => {
-          if (stopEvidence) throw new Error("Remote Pi did not close its process");
+        const done = handle.done.then(async outcome => {
           await mirror();
           return outcome;
         }).finally(() => {

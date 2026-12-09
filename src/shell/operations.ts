@@ -25,9 +25,11 @@ export function createOperations(path: string, capacity = 64) {
   const columns = db.query<{ name: string }, []>("PRAGMA table_info(operations)").all();
   // Claims from earlier builds may already have reached a guardian.
   if (!columns.some(column => column.name === "launched")) db.exec("ALTER TABLE operations ADD COLUMN launched INTEGER NOT NULL DEFAULT 1");
-  const rowFor = db.query<{ digest: string; outcome: string | null; launched: number }, [string]>("SELECT digest, outcome, launched FROM operations WHERE id = ?");
+  if (!columns.some(column => column.name === "launch_id")) db.exec("ALTER TABLE operations ADD COLUMN launch_id TEXT");
+  const rowFor = db.query<{ digest: string; outcome: string | null; launched: number; launch_id: string | null }, [string]>("SELECT digest, outcome, launched, launch_id FROM operations WHERE id = ?");
   const insert = db.query("INSERT INTO operations (id, digest, launched) VALUES (?, ?, 0)");
-  const mark = db.query("UPDATE operations SET launched = 1 WHERE id = ? AND outcome IS NULL");
+  const mark = db.query("UPDATE operations SET launched = 1, launch_id = ? WHERE id = ? AND outcome IS NULL");
+  const confirmIdleStop = db.query("UPDATE operations SET outcome = json_remove(outcome, '$.stopEvidence') WHERE id = ? AND json_extract(outcome, '$.stopEvidence') = 'provider_idle'");
   const clear = db.query("DELETE FROM events WHERE id = ?");
   const unsettled = db.query<{ count: number }, []>("SELECT count(*) AS count FROM operations WHERE outcome IS NULL");
   const nextSeq = db.query<{ seq: number }, [string]>("SELECT coalesce(max(seq), 0) + 1 AS seq FROM events WHERE id = ?");
@@ -67,9 +69,11 @@ export function createOperations(path: string, capacity = 64) {
   });
   return {
     claimed, claim: claim.immediate, record: record.immediate, cancelPending: cancelPending.immediate,
-    markLaunched(id: string) {
-      if (!mark.run(id).changes) throw new ProviderError("conflict", "Operation has been cancelled");
+    markLaunched(id: string, launchId?: string) {
+      if (!mark.run(launchId ?? null, id).changes) throw new ProviderError("conflict", "Operation has been cancelled");
     },
+    launchId(id: string) { return owned(id).launch_id ?? id; },
+    confirmIdleStop(id: string) { confirmIdleStop.run(id); },
     release(id: string) {
       if (!owned(id).outcome) throw new ProviderError("conflict", "Operation has not settled");
       clear.run(id);

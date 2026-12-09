@@ -4,8 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { clipSubagentProjection, type ProviderTranscriptItem, type SubagentProjection, type SubagentStepSummary } from "@chrona/contracts/steward";
-import { PI_TRANSCRIPT_MAX_BYTES } from "./pi-transcript";
-import { transcriptRedactor } from "./transcript-redaction";
+import { transcriptRedactor, PI_TRANSCRIPT_MAX_BYTES } from "./transcript-redaction";
 
 const identity = z.string().min(1).max(128);
 const count = z.number().int().nonnegative().safe();
@@ -13,7 +12,7 @@ const model = z.string().min(1).max(500);
 const timestamp = z.iso.datetime({ offset: true }).max(64);
 const task = z.object({ agent: z.string().trim().min(1), task: z.string(), model: model.optional() });
 const dispatch = task.partial().extend({
-  action: z.unknown().optional(), workflow: z.unknown().optional(), chain: z.unknown().optional(), async: z.unknown().optional(),
+  action: z.unknown().optional(), workflow: z.unknown().optional(), chain: z.unknown().optional(),
   tasks: z.array(task).min(1).max(300).optional(),
 });
 const activity = z.object({ currentTool: z.string().optional(), toolCount: count.optional() });
@@ -34,12 +33,21 @@ const workflowChild = z.object({
   childId: identity, agent: task.shape.agent.optional(), model: model.optional(), activity: activity.optional(),
   state: z.enum(["pending", "running", "completed", "failed", "paused", "stopped", "rejected", "detached"]),
 });
+const asyncReceipt = z.object({ mode: z.enum(["single", "workflow"]), asyncId: identity });
 const details = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("single"), results: z.array(childResult).max(1), progress: z.array(progress).max(1).optional(), asyncId: z.string().nullish() }),
   z.object({ mode: z.literal("workflow"), results: z.array(childResult).max(300), asyncId: z.string().nullish(),
     workflowChildren: z.object({ version: z.literal(1), parentToolCallId: identity, children: z.array(workflowChild).max(300) }),
   }),
 ]);
+const completionNotice = z.object({
+  customType: z.literal("subagent-notify"), content: z.string(),
+  details: z.object({ runs: z.array(z.object({
+    agent: task.shape.agent, runId: identity.optional(), id: identity.optional(),
+    status: z.enum(["completed", "failed", "paused", "stopped"]),
+    source: z.string().optional(), taskInfo: z.string().optional(), scheduleOrigin: z.unknown().optional(),
+  }).nullable()).max(300) }),
+});
 const rpcResult = z.object({ content: z.array(z.object({ type: z.string(), text: z.string().optional() })), details: z.unknown().optional() });
 const persistedResult = z.object({ type: z.literal("message"), message: z.object({
   role: z.literal("toolResult"), toolName: z.literal("subagent"), toolCallId: identity, details: z.unknown().optional(),
@@ -74,7 +82,7 @@ function dispatchProjections(callId: string, args: unknown, status: "queued" | "
   const parsed = dispatch.safeParse(args);
   if (!parsed.success) return [];
   const input = parsed.data;
-  if (input.action != null && input.action !== "null" || input.async === true || input.chain != null ||
+  if (input.action != null && input.action !== "null" || input.chain != null ||
     input.workflow === true || typeof input.workflow === "string" && !["null", "false"].includes(input.workflow)) return [];
   const children = input.tasks ?? (input.agent && input.task !== undefined ? [{ agent: input.agent, task: input.task, model: input.model }] : []);
   return children.map((child, index) => clipSubagentProjection({
@@ -97,6 +105,37 @@ function statusFromProgress(status: z.infer<typeof workflowChild>["state"]): Sta
     case "rejected": return "failed";
     default: return status;
   }
+}
+
+export function piSubagentCompletions(raw: unknown, at: string, recordId: string, redact: Redact): Result[] {
+  const parsed = completionNotice.safeParse(raw);
+  if (!parsed.success) return [];
+  const { content, details: { runs } } = parsed.data;
+  // Correlate using structured details. The extension supplies output previews only in the notice body.
+  const lines = stripVTControlCharacters(content).split(/\r?\n/);
+  const grouped = lines[0]?.startsWith("Background tasks completed (");
+  const headings = runs.map((run, index) => run ? `${index + 1}. ${run.agent}${run.taskInfo ?? ""}` : undefined);
+  let nextHeading = 2;
+  const positions = grouped ? headings.map(heading => {
+    const position = heading === undefined ? -1 : lines.findIndex((line, i) => i >= nextHeading && (line === heading || line.startsWith(`${heading} — scheduled run from `)));
+    if (position >= 0) nextHeading = position + 1;
+    return position;
+  }) : [];
+  const endedAt = timestamp.safeParse(at).data;
+  return runs.flatMap((run, index) => {
+    const id = run?.runId ?? run?.id;
+    if (!id || !run || run.source === "foreground" || run.scheduleOrigin !== undefined) return [];
+    const status = statusFromProgress(run.status);
+    const start = grouped ? positions[index] : runs.length === 1 && lines[0]?.startsWith("Background task ") ? 0 : -1;
+    const end = grouped ? positions.slice(index + 1).find(position => position >= 0) : undefined;
+    const body = start < 0 ? [] : lines.slice(start + 1, end).filter((line, i) => i !== 0 || !line.startsWith("Workflow receipt: "));
+    const footer = body.findIndex(line => /^(?:Retention-managed async directory|Workflow run|Child runs|Child outputs|Reconciled detached child|Parallel handoff|Session(?: file| share error)?|Watchdog blockers|Parent action):/.test(line));
+    const summary = redact(body.slice(0, footer < 0 ? undefined : footer).join("\n").trim());
+    const error = status === "failed" ? /^Error(?: \([^\n]+\))?: (.+)/.exec(summary)?.[1] : undefined;
+    const subagent = clipSubagentProjection({ ...base(id, run.agent, status, redact), summary, error, endedAt: status === "waiting" ? undefined : endedAt });
+    return [{ id: `${recordId}:${index}`, at, kind: "result", tool: "subagent", callId: id, subagent,
+      text: subagent.summary ?? "", error: status === "failed" || status === "cancelled" }];
+  });
 }
 
 function resultStatus(row: Child): Status {
@@ -126,7 +165,17 @@ function singleResultFallback(text: string) {
     .trim();
 }
 
-function resultProjections(callId: string, raw: unknown, redact: Redact, text: string, terminal: boolean, at?: string) {
+type AsyncReceipt = z.infer<typeof asyncReceipt>;
+
+function resultProjections(callId: string, raw: unknown, redact: Redact, text: string, terminal: boolean, at?: string,
+  initial: SubagentProjection[] = [], receipt?: AsyncReceipt) {
+  if (receipt) {
+    const { mode, asyncId } = receipt;
+    const title = mode === "workflow" ? "Workflow" : /^Async: (.+?) \[/m.exec(text)?.[1] ?? "Subagent";
+    const launch = initial.length === 1 && !initial[0].batchId ? initial[0] : undefined;
+    return [clipSubagentProjection({ ...base(asyncId, launch?.title ?? title, "running", redact), prompt: launch?.prompt,
+      model: launch?.model, startedAt: timestamp.safeParse(at).data })];
+  }
   const parsed = details.safeParse(raw);
   if (!parsed.success || typeof parsed.data.asyncId === "string") return [];
   const data = parsed.data;
@@ -209,9 +258,12 @@ function createPiSubagentProgress() {
         const result = terminal ? record.result : record.partialResult;
         const failed = terminal && record.isError;
         const text = result.content.filter(block => block.type === "text").map(block => block.text ?? "").join("\n");
-        const next = resultProjections(toolCallId, result.details, redact, text, terminal);
+        const receipt = asyncReceipt.safeParse(result.details).data;
+        const next = failed && receipt ? [] : resultProjections(toolCallId, result.details, redact, text, terminal, undefined, previous, receipt);
         if (failed && !next.length && previous.length === 1 && !previous[0].batchId) {
           projections = [clipSubagentProjection({ ...previous[0], status: "failed", error: redact(text) })];
+        } else if (terminal && receipt && next.length) {
+          projections = next;
         } else if (!terminal || next.length) {
           const updates = new Map(next.map(child => [child.id, withDispatch(child, previous)]));
           projections = previous.map(child => updates.get(child.id) ?? child);
@@ -289,6 +341,7 @@ export async function projectPiSubagents(items: ProviderTranscriptItem[], input:
   if (!live && !items.some(item => item.kind !== "text" && item.tool === "subagent")) return items;
   const redact = displayRedactor(), readDetails = readResultDetails(sessionDir);
   const calls = new Map<string, SubagentProjection[]>(), results = new Map<Result, SubagentProjection[]>();
+  const completions = new Map(items.flatMap(item => item.kind === "result" && item.subagent && item.callId === item.subagent.id ? [[item.subagent.id, item.subagent] as const] : []));
   const settled = new Map<string, SubagentProjection[]>();
   for (const item of items) {
     if (item.kind !== "tool" || item.tool !== "subagent" || !item.callId || !identity.safeParse(item.callId).success) continue;
@@ -299,25 +352,34 @@ export async function projectPiSubagents(items: ProviderTranscriptItem[], input:
   }
   for (const item of items.toReversed()) {
     if (item.kind !== "result" || item.tool !== "subagent" || !item.callId || !identity.safeParse(item.callId).success) continue;
+    if (item.subagent) continue;
     const metadata = await readDetails(item), initial = calls.get(item.callId) ?? [];
-    let children = resultProjections(item.callId, metadata, redact, item.text, true, item.at);
+    const receipt = asyncReceipt.safeParse(metadata).data;
+    let children = item.error && receipt ? [] : resultProjections(item.callId, metadata, redact, item.text, true, item.at, initial, receipt);
     if (item.error && !children.length && initial.length === 1 && !initial[0].batchId) {
       const ended = timestamp.safeParse(item.at);
       const current = live?.read(item.callId)?.[0] ?? initial[0];
       children = [clipSubagentProjection({ ...current, status: "failed", error: redact(item.text), endedAt: ended.success ? ended.data : undefined })];
     }
     children = children.map(child => withDispatch(child, initial));
+    if (!item.error && receipt && children.length) {
+      const launch = children[0];
+      const completion = completions.get(receipt.asyncId);
+      if (completion) children = [mergePiSubagentCompletion(launch, completion)];
+    }
     if (children.length) results.set(item, children);
     if (!settled.has(item.callId)) settled.set(item.callId, children);
   }
   const projected: { rows: ProviderTranscriptItem[]; bytes: number }[] = [];
   let usedItems = items.length, bytes = Buffer.byteLength(JSON.stringify(items)) + (envelopeBytes ?? 0);
+  const launches = new Map([...results.values()].flatMap(children => children.map(child => [child.id, child] as const)));
   for (const item of items) {
     const originalBytes = Buffer.byteLength(JSON.stringify(item)) + 1;
     let rows = [item], rowBytes = originalBytes;
     if (item.kind !== "text" && item.callId) {
-      const children = item.tool === "subagent" ? (item.kind === "result" ? results.get(item) :
-        resultsForCall(item.callId, settled, live, calls)) : undefined;
+      const launch = item.kind === "result" && item.subagent && launches.get(item.subagent.id);
+      const children = launch && item.subagent ? [mergePiSubagentCompletion(launch, item.subagent)] : item.tool === "subagent" && !item.subagent ?
+        (item.kind === "result" ? results.get(item) : resultsForCall(item.callId, settled, live, calls)) : undefined;
       const output = item.kind === "tool" && !children?.length ? live?.output(item.callId) : undefined;
       if (children?.length || output) {
         const candidate = children?.length ? attachPiSubagents(item, children) : [{ ...item, output }];
@@ -344,8 +406,18 @@ export async function projectPiSubagents(items: ProviderTranscriptItem[], input:
   return first > 0 && usedItems < limit && bytes + Buffer.byteLength(JSON.stringify(gap)) + 1 <= PI_TRANSCRIPT_MAX_BYTES ? [gap, ...tail] : tail;
 }
 
+export function mergePiSubagentCompletion(launch: SubagentProjection, completion: SubagentProjection): SubagentProjection {
+  return clipSubagentProjection({ ...launch, ...completion, title: launch.title === "Subagent" ? completion.title : launch.title,
+    prompt: launch.prompt, model: launch.model, startedAt: launch.startedAt });
+}
+
 function resultsForCall(callId: string, settled: Map<string, SubagentProjection[]>, live: Live | undefined, calls: Map<string, SubagentProjection[]>) {
   const terminal = settled.get(callId);
   if (terminal?.length) return terminal;
-  return live?.read(callId) ?? terminal ?? calls.get(callId);
+  const initial = calls.get(callId);
+  const current = live?.read(callId);
+  if (current?.length === 1 && !current[0].batchId && initial?.length === 1 && !initial[0].batchId) {
+    return [clipSubagentProjection({ ...current[0], prompt: initial[0].prompt ?? current[0].prompt, model: current[0].model ?? initial[0].model })];
+  }
+  return current ?? terminal ?? initial;
 }

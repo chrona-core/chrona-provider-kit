@@ -11,10 +11,10 @@ if (role === "owner") {
 } else if (role === "task") {
   writeFileSync(join(root, "task"), String(process.pid));
   writeFileSync(join(root, "guardian"), String(process.ppid));
-  // A new session escapes the task's process group, while retaining its pipes.
-  spawn(process.execPath, [import.meta.filename, "leaf", root, mode], { detached: true, stdio: "inherit" });
+  // Linux also exercises a descendant that leaves the task's process group.
+  spawn(process.execPath, [import.meta.filename, "leaf", root, mode], { detached: !mode.startsWith("group-"), stdio: "inherit" });
   while (!existsSync(join(root, "leaf"))) await Bun.sleep(5);
-  if (mode === "exit") process.exit(7);
+  if (mode.endsWith("exit")) process.exit(7);
   setInterval(() => {}, 1000);
 } else if (role === "leaf") {
   writeFileSync(join(root, "leaf"), String(process.pid));

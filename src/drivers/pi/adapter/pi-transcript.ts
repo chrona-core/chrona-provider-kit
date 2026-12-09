@@ -2,10 +2,10 @@ import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { runtimeBatchDetailsSchema, type ProviderTranscriptItem } from "@chrona/contracts/steward";
-import { transcriptRedactor } from "./transcript-redaction";
+import { transcriptRedactor, PI_TRANSCRIPT_MAX_BYTES } from "./transcript-redaction";
+import { piSubagentCompletions } from "./subagent-transcript";
 
-/** Leave room below the ordinary 256 KiB module result bound, including cursors and gaps. */
-export const PI_TRANSCRIPT_MAX_BYTES = 192 * 1024;
+export { PI_TRANSCRIPT_MAX_BYTES } from "./transcript-redaction";
 const READ_BYTES = 1024 * 1024;
 const cursorSchema = z.object({
   v: z.literal(1), file: z.string().min(1).max(8192), identity: z.string().max(128),
@@ -84,7 +84,11 @@ function parse(line: Buffer, file: string, offset: number, redact: Redact): Prov
     return null;
   }
   const recordId = `${file}:${offset}`;
-  return entry && typeof entry === "object" ? items(entry, recordId, redact).map((item, block) => ({ ...item, id: `${recordId}:${block}` })) : [];
+  if (!entry || typeof entry !== "object") return [];
+  if (entry.type === "custom_message") {
+    return piSubagentCompletions(entry, entry.timestamp ?? "", recordId, value => redact(value, Number.MAX_SAFE_INTEGER));
+  }
+  return items(entry, recordId, redact).map((item, block) => ({ ...item, id: `${recordId}:${block}` }));
 }
 
 

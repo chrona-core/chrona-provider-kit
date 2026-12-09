@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema, subagentProjectionSchema } from "@chrona/contracts/steward";
 
+export const remoteDriver = z.enum(["pi", "codex"]);
+export type RemoteDriver = z.infer<typeof remoteDriver>;
+export const driverLabels = { pi: "Pi", codex: "Codex" } satisfies Record<RemoteDriver, string>;
+
 export const operationId = z.string().regex(/^[\w-]{1,128}$/);
 export const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const toolName = z.string().regex(/^m_[\w-]{1,62}$/);
@@ -47,7 +51,7 @@ export const directoryListing = z.strictObject({
   entries: z.array(z.strictObject({ name: z.string(), path: z.string(), isGitRepo: z.boolean() })).max(200),
   truncated: z.boolean(),
 });
-export const remoteOutcome = runtimeOutcomeSchema.omit({ stopEvidence: true }).strict();
+export const remoteOutcome = runtimeOutcomeSchema.strict();
 export const transcriptItem = runtimeTranscriptSchema.element;
 export const remoteEvent = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("transcript_item"), item: transcriptItem }).strict(),

@@ -10,13 +10,18 @@ import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
 import { clipSubagentProjection } from "@chrona/contracts/steward";
-import { directoryArgs, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput } from "./remote-protocol";
+import { directoryArgs, driverLabels, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput, type RemoteDriver } from "./remote-protocol";
 
 const hash = (text: string) => createHash("sha256").update(text).digest();
 const statusCode = { conflict: 409, not_found: 404, unknown: 503, capacity: 429, invalid: 400, forbidden: 403 } as const;
 const maxBody = 8 * 1024 * 1024;
 
-export function createRemoteDaemon({ driver, token, journal, directories }: { driver: AgentDriver; token: string; journal: string; directories?: DirectoryBrowser }) {
+type DaemonOptions = { driver: AgentDriver; token: string; journal: string; directories?: DirectoryBrowser;
+  driverId?: RemoteDriver; codex?: { driver: AgentDriver; journal: string } };
+type RemoteDaemon = { fetch(request: Request): Promise<Response>; maxBody: number; close(): void | Promise<void> };
+
+export function createRemoteDaemon({ driver, token, journal, directories, driverId = "pi", codex }: DaemonOptions): RemoteDaemon {
+  const codexDaemon = codex && createRemoteDaemon({ ...codex, token, directories, driverId: "codex" });
   if (!token || /\s/.test(token)) throw new Error("A nonempty Bearer token without whitespace is required");
   const authorization = hash(`Bearer ${token}`);
   const operations = createOperations(journal);
@@ -122,14 +127,14 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
       const entry = { launched: false, stopping: false, pending: Promise.resolve().then(() =>
         driver.startSession(approved, event => {
           if (liveTools || event.kind !== "live_tool") record(id, event);
-        }, () => {
+        }, launchId => {
           if (restriction) {
             if (parentId) activeParent(parentId);
             if (realpathSync(cwd!) !== cwd || projectRoot && realpathSync(projectRoot) !== projectRoot) {
               throw new ProviderError("forbidden", "Restricted directory changed before launch");
             }
           }
-          operations.markLaunched(id);
+          operations.markLaunched(id, launchId);
           entry.launched = true;
         }, restriction)) };
       sessions.set(id, entry);
@@ -138,7 +143,10 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
         if (!closed && !operations.status(id).outcome) record(id, { kind: "settled", outcome });
       }).catch(error => {
         if (closed) return;
-        if (!operations.cancelPending(id, true)) report("operation_unconfirmed", error);
+        if (operations.cancelPending(id, true)) {
+          report("operation_launch_failed", error);
+          notify(id);
+        } else report("operation_unconfirmed", error);
       }).finally(() => sessions.delete(id));
     }
     return Response.json({ operationId: id });
@@ -148,7 +156,7 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     if (status.outcome || sessions.has(id)) return status;
     if (operations.cancelPending(id, true)) return operations.status(id);
     if (!driver.recoverStop) return status;
-    const outcome = await driver.recoverStop(id);
+    const outcome = await driver.recoverStop(operations.launchId(id));
     const current = operations.status(id);
     if (!outcome || current.outcome || sessions.has(id)) return current;
     record(id, { kind: "settled", outcome });
@@ -162,7 +170,14 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     if (abort && operations.cancelPending(id)) { notify(id); return Response.json({ requested: true }); }
     const status = await observe(id);
     if (action === "release") { operations.release(id); notify(id); return Response.json({ released: true }); }
-    if (abort && status.outcome) return Response.json({ requested: true });
+    if (abort && status.outcome) {
+      if (status.outcome.stopEvidence === "provider_idle") {
+        if (!driver.stopIdle) throw new ProviderError("unknown", "Idle process stop is unconfirmed");
+        await driver.stopIdle(id, operations.launchId(id));
+        operations.confirmIdleStop(id);
+      }
+      return Response.json({ requested: true });
+    }
     const session = await entry?.pending;
     if (!session || status.outcome) throw new ProviderError("unknown", "Operation requires reconciliation");
     if (action === "inject") {
@@ -183,12 +198,21 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
     }
     try {
       const url = new URL(request.url);
+      if (codexDaemon && url.pathname.startsWith("/codex/v1/")) {
+        url.pathname = url.pathname.slice("/codex".length);
+        return await codexDaemon.fetch(new Request(url, request));
+      }
       const route = `${request.method} ${url.pathname}`;
       if (route === "GET /v1/health") {
         const health = await driver.health();
-        const drivers = directories ? [{ driver: "pi", label: "Pi", available: health.available,
-          capabilities: { conversation: true, completion: false, native: false, images: true, interactions: false, resume: true, liveTranscript: true },
+        const drivers = directories ? [{ driver: driverId, label: driverLabels[driverId], available: health.available,
+          capabilities: { conversation: true, completion: false, native: false, images: driverId === "pi", interactions: false, resume: true, liveTranscript: true as const },
           workspaceRoot: health.workspaceRoot, directoryPolicy: directories.policy }] : undefined;
+        if (drivers && codex) {
+          const other = await codex.driver.health();
+          drivers.push({ ...drivers[0], driver: "codex", label: driverLabels.codex, available: other.available,
+            workspaceRoot: other.workspaceRoot, capabilities: { ...drivers[0].capabilities, images: false } });
+        }
         return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }) }, secrets)));
       }
       if (route === "GET /v1/environment" && directories) return Response.json(redactTranscript({ hostname: hostname(), platform: platform(), homeDir: directories.homeDir, defaultCwd: directories.defaultCwd, directoryPolicy: directories.policy }, secrets));
@@ -253,10 +277,11 @@ export function createRemoteDaemon({ driver, token, journal, directories }: { dr
   }
   return {
     fetch, maxBody,
-    close() {
+    async close() {
       closed = true;
       for (const id of [...waiters.keys()]) notify(id);
       operations.close();
+      await Promise.all([driver.closeIdle?.(), codexDaemon?.close()]);
     },
   };
 }

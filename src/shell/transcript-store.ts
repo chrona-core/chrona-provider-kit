@@ -11,9 +11,9 @@ const tailBytes = 192 * 1024;
 type Item = z.infer<typeof transcriptItem>;
 type Row = { position: number; item: string; bytes: number };
 
-export function openTranscriptStore(directory: string, secrets: readonly string[] = []) {
+export function openTranscriptStore(directory: string, secrets: readonly string[] = [], filename = "remote-transcript.sqlite") {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const db = new Database(join(directory, "remote-transcript.sqlite"), { create: true, strict: true });
+  const db = new Database(join(directory, filename), { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 3000;" +
     "CREATE TABLE IF NOT EXISTS items (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, item TEXT NOT NULL, bytes INTEGER NOT NULL);");
   const insert = db.query("INSERT INTO items (id, item, bytes) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING");
