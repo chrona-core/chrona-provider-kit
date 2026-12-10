@@ -5,11 +5,12 @@ import { hostname, platform } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { processCapability } from "@chrona/process";
-import { providerModelsV1 } from "@chrona/contracts/steward";
+import { providerModelsV1, type ProviderEvents } from "@chrona/contracts/steward";
 import { z } from "zod";
 import type { AgentDriver, RemoteOutcome, RemoteRun } from "../../driver";
 import { ProviderError } from "../../shell/operations";
 import { localContext, localProcessLauncher } from "../../transport/local";
+import { approvalItem, answerCodexRequest } from "./approvals";
 import { codexRpc } from "./rpc";
 
 const thread = z.object({ id: z.uuid() });
@@ -56,7 +57,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
       return await rpc.request(method, params);
     } finally { await rpc.stop(); }
   }
-  const driver: AgentDriver = {
+  const driver = {
     async health() {
       const capability = processCapability(options);
       const executableError = await access(command, constants.X_OK).then(() => null, error => `Codex executable is unavailable (${error.code ?? "unknown"})`);
@@ -82,7 +83,8 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
       return { outcome: "failed", sessionId: null, error: evidence === "never_started" ? "Host restarted before Codex launched"
         : "Host restarted. Codex descendants are confirmed stopped; the previous turn outcome is unknown." };
     },
-    async startSession(run, emit, beforeLaunch, restriction) {
+    async startSession(run: RemoteRun, emit: Parameters<AgentDriver["startSession"]>[1],
+      beforeLaunch: Parameters<AgentDriver["startSession"]>[2], restriction?: Parameters<AgentDriver["startSession"]>[3], ask?: ProviderEvents["question"]) {
       if (restriction || run.beforeAgentStart || run.tools.length) {
         return unavailable("Codex conversations do not support Chrona tools");
       }
@@ -94,6 +96,9 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
       let rpc: ReturnType<typeof codexRpc>;
       let turnId: string | undefined;
       let aborting = false;
+      let startingTurn = false;
+      let finishedTurn = false;
+      const approvalItems = new Map<string, z.infer<typeof approvalItem>>();
       let partialId = "";
       let partial = "";
       let summaryIndex = 0;
@@ -117,13 +122,29 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         const launcher = localProcessLauncher(receipts, run.operationId);
         beforeLaunch();
         launching = true;
-        rpc = codexRpc(launcher.launch(command, args, { ...options, cwd,
+        const launchArgs = ask ? [...args, "--enable", "request_permissions_tool", "--enable", "default_mode_request_user_input"] : args;
+        rpc = codexRpc(launcher.launch(command, launchArgs, { ...options, cwd,
           ...(deadline < Infinity ? { timeoutMs: Math.min(2_147_483_647, Math.max(1, deadline - Date.now())) } : {}),
         }), (method, raw) => {
           if (threadEvent.safeParse(raw).data?.threadId !== sessionId) return;
-          if (method === "turn/started" || method === "turn/completed") {
+          if (method === "serverRequest/resolved") {
+            const resolved = z.object({ requestId: z.union([z.number(), z.string()]) }).safeParse(raw);
+            if (resolved.success) rpc.dismissRequest(resolved.data.requestId);
+          } else if (method === "turn/started" || method === "turn/completed") {
+            if (!startingTurn) return;
             const { turn: active } = turnEvent.parse(raw);
-            if (associate(active.id) && method === "turn/completed") completed.resolve(active);
+            if (associate(active.id) && method === "turn/completed") {
+              finishedTurn = true;
+              rpc.dismissRequests();
+              completed.resolve(active);
+            }
+          } else if (method === "item/started" && ask && startingTurn && !finishedTurn) {
+            const event = z.object({ turnId: z.string(), item: approvalItem }).safeParse(raw);
+            if (event.success && associate(event.data.turnId)) {
+              const { item } = event.data;
+              if (approvalItems.size >= 50) approvalItems.delete(approvalItems.keys().next().value!);
+              approvalItems.set(item.id, item);
+            }
           } else if (method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta") {
             const thinking = method === "item/reasoning/summaryTextDelta";
             const event = deltaEvent.extend({ summaryIndex: z.number().int().nonnegative().default(0) }).parse(raw);
@@ -137,6 +158,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
           } else if (method === "item/completed") {
             const { item, turnId: id } = itemEvent.parse(raw);
             if (!associate(id)) return;
+            approvalItems.delete(item.id);
             const identity = `codex:${item.id}`;
             const at = new Date().toISOString();
             if (item.type === "userMessage") {
@@ -156,7 +178,13 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
               emit({ kind: "transcript_item", item: { id: identity, messageId: identity, kind: "text", text: item.text, at } });
             }
           }
-        });
+        }, ask && ((method, raw, signal) => {
+          const event = z.object({ threadId: z.string(), turnId: z.string() }).safeParse(raw);
+          if (!startingTurn || aborting || finishedTurn || !event.success || event.data.threadId !== sessionId || event.data.turnId !== turnId) {
+            return Promise.resolve(undefined);
+          }
+          return answerCodexRequest(method, raw, approvalItems, ask, signal, deadline);
+        }));
       } catch (error) {
         contexts.delete(run.contextKey);
         if (!launching && error instanceof ProviderError) return unavailable(error.message);
@@ -164,7 +192,8 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
       }
       const ready = (async () => {
         await rpc.initialize();
-        const config = { cwd, model: run.model, sandbox: "read-only", approvalPolicy: "never", developerInstructions: run.systemPrompt };
+        const config = { cwd, model: run.model, sandbox: "workspace-write", approvalPolicy: ask ? "on-request" : "never",
+          ...(ask ? { approvalsReviewer: "user" } : {}), developerInstructions: run.systemPrompt };
         const reply = await rpc.request(sessionId ? "thread/resume" : "thread/start", sessionId
           ? { ...config, threadId: sessionId, excludeTurns: true } : config);
         const id = z.object({ thread }).parse(reply).thread.id;
@@ -173,6 +202,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         sessionId = id;
         if (aborting) throw new Error("Codex turn cancelled before start");
         const selectedEffort = effort.optional().parse(run.providerOptions?.thinking);
+        startingTurn = true;
         const result = z.object({ turn }).parse(await rpc.request("turn/start", { threadId: id, input: turnInput(run.prompt, run.images), effort: selectedEffort }));
         if (!associate(result.turn.id)) throw new Error("Codex started an unexpected turn");
         return { threadId: id, turnId: result.turn.id };
@@ -199,6 +229,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         async abort() {
           if (aborting) return;
           aborting = true;
+          rpc.dismissRequests();
           try {
             const { threadId, turnId } = await ready;
             await rpc.request("turn/interrupt", { threadId, turnId });
@@ -209,7 +240,7 @@ export function createCodexDriver({ command, workspace, receipts, helperPath }: 
         },
       };
     },
-  };
+  } satisfies AgentDriver;
   return { ...driver, async authenticated() {
     const result = z.object({ account: z.object({}).nullable(), requiresOpenaiAuth: z.boolean() })
       .parse(await inspect("account/read", { refreshToken: false }));
