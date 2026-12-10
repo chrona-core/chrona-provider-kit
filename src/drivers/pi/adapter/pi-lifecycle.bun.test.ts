@@ -161,7 +161,7 @@ test.skipIf(darwin)("reuses an idle Pi CLI and binds only the current Run's tool
     const second = await run("second", first.sessionId);
     expect(second).toMatchObject({ outcome: "finished", stopEvidence: "provider_idle" });
     expect(await f.marked("settled-2")).toBe(true);
-    expect(launches).toEqual([true, false]);
+    expect(launches).toEqual([true, false, true]);
     expect(calls).toEqual(["first", "second"]);
     expect(await f.marked("stale-authorized")).toBe(false);
     expect(await f.marked("last-write")).toBe(false);
@@ -448,20 +448,20 @@ test.each(["unexpected-command", "trusted-command", "trusted-command-legacy"])("
     for (const flag of ["--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--tools"]) expect(launch.args).not.toContain(flag);
   }
 });
-test("rejects a version mismatch before model work", async () => {
+test("[PKIT-012] rejects an unsupported installed version before model work", async () => {
   const f = await fixture("bad-version");
   expect((await f.provider.health()).available).toBe(false);
   expect((await f.provider.start(f.input).done).outcome).toBe("unavailable");
   expect(await f.marked("launch.json")).toBe(false);
 });
-test("accepts the default 1.5.2 pin, explicit legacy pin, and supported 1.x pins", async () => {
+test("[PKIT-012] accepts actual supported Pi versions without matching the configured version", async () => {
   const legacy = await fixture(), modern = await fixture("version-1.3"), newer = await fixture("version-1.4");
   const defaults = await fixture("version-1.5.2");
   expect((await createPiProvider({ ...defaults.options, expectedVersion: undefined }).start(defaults.input).done).outcome).toBe("finished");
   expect((await legacy.provider.start(legacy.input).done).outcome).toBe("finished");
-  expect((await createPiProvider({ ...modern.options, expectedVersion: "1.3.0" }).start(modern.input).done).outcome).toBe("finished");
-  expect((await createPiProvider({ ...newer.options, expectedVersion: "1.4.0" }).start(newer.input).done).outcome).toBe("finished");
-  for (const pin of ["9.9.9", "1.2.0", "2.0.0"]) expect((await createPiProvider({ ...legacy.options, expectedVersion: pin }).health()).available).toBe(false);
+  expect((await createPiProvider({ ...modern.options, expectedVersion: undefined }).start(modern.input).done).outcome).toBe("finished");
+  expect((await createPiProvider({ ...newer.options, expectedVersion: "1.3.0" }).start(newer.input).done).outcome).toBe("finished");
+  expect((await createPiProvider({ ...newer.options, expectedVersion: "1.3.0" }).health()).available).toBe(true);
 });
 test("expired deadlines never start the Provider", async () => {
   const f = await fixture();

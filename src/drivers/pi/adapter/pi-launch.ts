@@ -14,6 +14,7 @@ export type PiProviderOptions = {
   /** User-selected profile; omitted inherits PI_CODING_AGENT_DIR, then Pi's normal HOME/.pi/agent. */
   agentDir?: string;
   configurationRevision?: string;
+  /** Version binding for restricted delegation; ordinary operations discover the installed version. */
   expectedVersion?: string; model?: string; resourcesFile?: string; executionMode?: "trusted-local" | "required-isolation";
   chronaExtension: string; webExtension?: string | null; agentUrl?: string;
   /** The browser tool (v2-12): its extension, and where runs get a browser from; without either runs have no browser tool. */
@@ -33,7 +34,9 @@ export type PiProviderOptions = {
   processHelper?: string;
 };
 export type PiLaunchConfig = {
-  options: PiProviderOptions; command: string; agentDir: string; agentDirSource: "option" | "environment" | "default"; version: string;
+  options: PiProviderOptions; command: string; agentDir: string; agentDirSource: "option" | "environment" | "default";
+  /** Initial version hint, replaced with the installed version by inspectPiLaunch. */
+  version: string;
   extension: string; web: string | null; browserExtension: string | null; resources: PiResources; resourceError: string | null;
 };
 const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === "" || path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path); };
@@ -65,10 +68,7 @@ export function configurationError(config: PiLaunchConfig): string | null {
   if (!isAbsolute(config.command)) return "Configure an absolute, service-specific Pi executable";
   if (!validProfile(config)) return config.agentDirSource === "default" ? "Pi default profile must be a directory" : "Pi profile must be an existing canonical directory";
   if (config.options.workspaceRoot && profileOverlaps(config.agentDir, resolve(config.options.workspaceRoot))) return "Pi profile must be separate from the session workspace";
-  if (config.version !== "0.85.0" && !modernPi(config.version)) return "Unsupported Pi version pin";
   if (config.resourceError) return config.resourceError;
-  const resourceError = resourceVersionError(config.resources, config.version);
-  if (resourceError) return resourceError;
   const extensions = [[config.extension, "Chrona tools extension missing"], [config.web, "Pi web extension missing"], [config.browserExtension, "Pi browser extension missing"]] as const;
   return extensions.find(([path]) => path && !existsSync(path))?.[1] ?? null;
 }
@@ -109,7 +109,7 @@ async function healthVersion(config: PiLaunchConfig): Promise<VersionProbe> {
     return probe(config);
   }
   if (!file) return probe(config);
-  const key = JSON.stringify([config.command, config.agentDir, config.agentDirSource, config.version,
+  const key = JSON.stringify([config.command, config.agentDir, config.agentDirSource,
     String(file.dev), String(file.ino), String(file.mode), String(file.size), String(file.mtimeNs), String(file.ctimeNs)]);
   const cached = healthVersions.get(launch);
   if (cached?.key === key && cached.expires > Date.now()) return cached.result;
@@ -117,15 +117,24 @@ async function healthVersion(config: PiLaunchConfig): Promise<VersionProbe> {
   const entry = { key, expires: Date.now() + 30_000, result: probe(config) };
   healthVersions.set(launch, entry);
   const result = await entry.result;
-  if ((!result.ok || result.version !== config.version) && healthVersions.get(launch) === entry) healthVersions.delete(launch);
+  if ((!result.ok || !supportedPi(result.version)) && healthVersions.get(launch) === entry) healthVersions.delete(launch);
   return result;
 }
-export async function inspectPiLaunch(config: PiLaunchConfig, reuseHealthVersion = false): Promise<string | null> {
+const supportedPi = (version: string) => version === "0.85.0" || modernPi(version);
+
+/** Resolve the installed version for this operation. Restricted delegation retains its version binding. */
+export async function inspectPiLaunch(config: PiLaunchConfig, reuseHealthVersion = false, requireConfiguredVersion = false): Promise<string | null> {
   const invalid = configurationError(config);
   if (invalid) return invalid;
+  const pinnedVersion = config.options.expectedVersion ?? "1.5.2";
+  if (requireConfiguredVersion && !supportedPi(pinnedVersion)) return "Unsupported Pi version pin";
   const pi = await (reuseHealthVersion ? healthVersion(config) : probe(config));
   if (!pi.ok) return pi.error ?? "Pi binary unavailable or version probe timed out";
-  if (pi.version !== config.version) return "Pi version does not match the configured pin";
+  if (requireConfiguredVersion && pi.version !== pinnedVersion) return "Pi version does not match the configured pin";
+  if (!supportedPi(pi.version)) return "Unsupported installed Pi version";
+  const resourceError = resourceVersionError(config.resources, pi.version);
+  if (resourceError) return resourceError;
+  config.version = pi.version;
   return null;
 }
 export async function listPiModels(options: PiProviderOptions): Promise<string[]> {

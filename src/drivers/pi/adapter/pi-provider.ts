@@ -9,7 +9,7 @@ import { runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, typ
 import { createLoopbackChannel, type LoopbackChannel } from "chrona/transport";
 import { createPiCompletion } from "./pi-completion";
 import { launchPiProcess, type PiProcess } from "./pi-process";
-import { configurationError, inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, prepareContent, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
+import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, prepareContent, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
 export type { PiProviderOptions } from "./pi-launch";
 
 type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
@@ -522,9 +522,10 @@ class PiRun {
         if (this.inactive()) return;
         if (error) { this.stop("failed", error); return; }
       }
-      const staticError = configurationError(config);
-      if (staticError) { this.stop("unavailable", staticError); return; }
       const restricted = this.input.providerOptions?.chronaRestrictedDelegation === true;
+      const invalid = await inspectPiLaunch(config, false, restricted);
+      if (this.inactive()) return;
+      if (invalid) { this.stop("unavailable", invalid); return; }
       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
       const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
@@ -545,9 +546,6 @@ class PiRun {
         await warm.child.closed;
         if (this.inactive()) return;
       }
-      const invalid = await inspectPiLaunch(config);
-      if (this.inactive()) return;
-      if (invalid) { this.stop("unavailable", invalid); return; }
       if (profileOverlaps(config.agentDir, resolve(this.input.cwd))) { this.stop("unavailable", "Pi profile must be separate from the working directory"); return; }
       if (!restricted && (this.input.resources === "configured" || this.input.content?.length)) prepareContent(this.input);
       let session: Session | undefined;
@@ -730,19 +728,18 @@ export function createPiSessions() {
 }
 
 export function createPiProvider(options: PiProviderOptions, sessions?: Sessions): ProviderAdapter {
-  const config = piLaunchConfig(options);
   return {
     name: "pi",
     transcript: readPiTranscript,
     supportsRunModel: true,
     async health() {
-      const error = await inspectPiLaunch(config, true);
+      const error = await inspectPiLaunch(piLaunchConfig(options), true);
       return { available: error === null, sandboxed: false, error };
     },
     complete: createPiCompletion(options),
     start(input) {
       const run = new PiRun(piRunInput(input, options), options.idleTimeoutMs, options.nativeTimeoutMs, sessions);
-      run.start(config);
+      run.start(piLaunchConfig(options));
       return { contextUsage: () => run.contextUsage(), native: request => run.native(request), done: run.done, inject: (message, images) => run.inject(message, images), abort: () => run.abort() };
     },
   };

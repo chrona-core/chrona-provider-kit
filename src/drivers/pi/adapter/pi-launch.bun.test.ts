@@ -81,8 +81,11 @@ test("health shares a successful version probe while launch admission and change
     await writeFile(f.options.command!, "changed executable");
     expect(await inspectPiLaunch(config, true)).toBeNull();
     expect(probes).toBe(3);
-    expect(await inspectPiLaunch(piLaunchConfig({ ...options, expectedVersion: "1.3.8" }), true)).toContain("version does not match");
-    expect(probes).toBe(4);
+    const upgraded = piLaunchConfig({ ...options, expectedVersion: "1.3.8" });
+    expect(await inspectPiLaunch(upgraded, true)).toBeNull();
+    expect(upgraded.version).toBe("1.3.9");
+    expect(probes).toBe(3);
+    expect(await inspectPiLaunch(upgraded, true, true)).toContain("version does not match");
   } finally { await f.cleanup(); }
 });
 
@@ -241,19 +244,22 @@ test("explicit and environment-selected profiles require canonical directories a
   }
 });
 
-test("absolute executable, supported version, extension and separate workspace checks precede probing", async () => {
+test("[PKIT-012] static checks precede probing and restricted delegation retains version binding", async () => {
   const f = await fixture();
   let probes = 0;
   const launch = () => { probes++; return controlledProbe(Promise.resolve({ code: 0, signal: null })); };
   try {
     for (const [override, message] of [
       [{ command: "pi" }, "absolute"],
-      [{ expectedVersion: "2.0.0" }, "Unsupported Pi version pin"],
       [{ chronaExtension: join(f.dir, "missing-extension") }, "Chrona tools extension missing"],
       [{ workspaceRoot: f.options.agentDir }, "separate from the session workspace"],
     ] as const) expect(await inspectPiLaunch(piLaunchConfig({ ...f.options, ...override, launch }))).toContain(message);
     expect(probes).toBe(0);
-    expect(await inspectPiLaunch(piLaunchConfig({ ...f.options, expectedVersion: "1.3.8", launch }))).toBe("Pi version does not match the configured pin");
+    expect(await inspectPiLaunch(piLaunchConfig({ ...f.options, expectedVersion: "2.0.0", launch }), false, true)).toBe("Unsupported Pi version pin");
+    expect(await inspectPiLaunch(piLaunchConfig({ ...f.options, expectedVersion: "1.3.8", launch }), false, true)).toBe("Pi version does not match the configured pin");
+    const config = piLaunchConfig({ ...f.options, expectedVersion: undefined, launch });
+    expect(await inspectPiLaunch(config)).toBeNull();
+    expect(config.version).toBe("1.3.9");
   } finally { await f.cleanup(); }
 });
 

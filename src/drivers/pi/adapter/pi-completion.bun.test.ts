@@ -155,8 +155,8 @@ test("unverified version fails with a logged reason", async () => {
     expect(log).toHaveBeenCalledTimes(1);
     const entry = JSON.parse(String(log.mock.calls[0]![0]));
     expect(entry).toMatchObject({ component: "pi-completion", event: "completion_failed" });
-    expect(entry.error).toContain("requires CHRONA_STEWARD_PI_VERSION in 1.5.0, 1.5.2, 1.8.0");
-    expect(entry.error).toContain("configured 0.85.0");
+    expect(entry.error).toContain("requires verified token-limit support (1.5.0, 1.5.2, 1.8.0)");
+    expect(entry.error).toContain("installed 0.85.0");
   } finally { log.mockRestore(); }
 });
 test("piCompletionUnavailable accepts a valid 1.5.0 launch config", async () => {
@@ -164,15 +164,15 @@ test("piCompletionUnavailable accepts a valid 1.5.0 launch config", async () => 
   expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toBeNull();
 });
 test.each(["1.5.2", "1.8.0"])("piCompletionUnavailable accepts verified Pi %s", async version => {
-  const f = await fixture("ok", { version, pin: version });
+  const f = await fixture("ok", { version, pin: "1.5.0" });
   expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toBeNull();
 });
 test("piCompletionUnavailable explains an unsupported completion version", async () => {
   const f = await fixture("ok", { version: "0.85.0", pin: "0.85.0" });
-  expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toContain("configured 0.85.0");
+  expect(await piCompletionUnavailable(piLaunchConfig(f.providerOptions))).toContain("installed 0.85.0");
 });
-test("version mismatch refuses model launch", async () => {
-  const f = await fixture("ok", { version: "wrong" });
+test("[PKIT-024] unverified installed version refuses model launch despite a verified configured version", async () => {
+  const f = await fixture("ok", { version: "1.5.1", pin: "1.5.2" });
   await expect(f.complete(f.input)).rejects.toMatchObject({ code: "provider_error" });
   expect(await readFile(f.pid, "utf8").catch(() => null)).toBeNull();
 });
@@ -268,9 +268,9 @@ test("health reuses one version observation while real completion still probes a
   const { createPiProvider } = await import("./pi-provider");
   const health = await createPiProvider(options).health();
   expect(health.available).toBe(true);
-  expect(piCompletionVersionError(piLaunchConfig(options).version)).toBeNull();
+  expect(await piCompletionUnavailable(piLaunchConfig(options), true)).toBeNull();
   expect(probes).toBe(1);
   await createPiCompletion(options)(f.input);
   expect(probes).toBe(2);
-  expect(piCompletionVersionError("0.85.0")).toContain("configured 0.85.0");
+  expect(piCompletionVersionError("0.85.0")).toContain("installed 0.85.0");
 });

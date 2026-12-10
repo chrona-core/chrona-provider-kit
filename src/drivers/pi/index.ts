@@ -57,7 +57,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
     },
     async restrictedConversationVersion(fresh = false) {
-      return modernPi(config.version) && await inspectPiLaunch(config, !fresh) === null ? config.version : null;
+      return modernPi(config.version) && await inspectPiLaunch(config, !fresh, true) === null ? config.version : null;
     },
     listModels: cursor => piModelCatalog(options, cursor),
     closeIdle: () => sessions.close(),

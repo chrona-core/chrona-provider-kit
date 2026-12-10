@@ -24,11 +24,11 @@ const TOKEN_LIMIT_PI_VERSIONS = ["1.5.0", "1.5.2", "1.8.0"];
 /** Completion needs a version whose actual provider request cap has been verified. */
 export function piCompletionVersionError(version: string): string | null {
   return TOKEN_LIMIT_PI_VERSIONS.includes(version) ? null
-    : `Pi completion requires CHRONA_STEWARD_PI_VERSION in ${TOKEN_LIMIT_PI_VERSIONS.join(", ")} (configured ${version})`;
+    : `Pi completion requires verified token-limit support (${TOKEN_LIMIT_PI_VERSIONS.join(", ")}); installed ${version}`;
 }
 /** Why completion cannot run with this launch config, or null. Real launches always inspect readiness afresh. */
-export async function piCompletionUnavailable(config: ReturnType<typeof piLaunchConfig>): Promise<string | null> {
-  return piCompletionVersionError(config.version) ?? inspectPiLaunch(config);
+export async function piCompletionUnavailable(config: ReturnType<typeof piLaunchConfig>, reuseHealthVersion = false): Promise<string | null> {
+  return await inspectPiLaunch(config, reuseHealthVersion) ?? piCompletionVersionError(config.version);
 }
 function tokenLimitExtension(input: PiCompletionInput, dir: string): string {
   return `import { writeFileSync } from "node:fs";
@@ -161,8 +161,8 @@ async function cleanup(state: CompletionState, timer: ReturnType<typeof setTimeo
 
 /** One completion executor with a trusted token-cap extension; no tools, user extensions, sessions, or fallback. */
 export function createPiCompletion(options: PiProviderOptions) {
-  const config = piLaunchConfig(options);
   return async (input: PiCompletionInput): Promise<PiCompletionResult> => {
+    const config = piLaunchConfig(options);
     if (!Number.isSafeInteger(input.maxOutputTokens) || input.maxOutputTokens <= 0 || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs <= 0 || input.timeoutMs > 2_147_483_647) throw failure("provider_error");
     const state: CompletionState = { expired: false };
     let timer: ReturnType<typeof setTimeout> | undefined, workPromise: Promise<PiCompletionResult> | undefined;
