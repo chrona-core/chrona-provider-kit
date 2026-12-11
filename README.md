@@ -10,4 +10,4 @@ bun run typecheck
 bun test
 ```
 
-The Chrona Pi and Remote modules build against this source tree. Check out `chrona-provider-kit` alongside the module repositories when building them.
+Pi, Codex, Antigravity and Remote build against the versioned `@chrona/provider-kit` package. Use `bun pm pack --ignore-scripts` to produce its npm tarball. An npm-compatible registry must provide the exact packages locked in `bun.lock`. For an isolated build, configure the `@chrona` and `@chrona-org` scopes in Bun to point to a local registry serving the same package bytes.

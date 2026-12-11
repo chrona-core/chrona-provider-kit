@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readlink, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { piModelCatalog } from "./pi-model-catalog";
 import { createPiProvider } from "./pi-provider";
-import { listPiModels, prepareContent } from "./pi-launch";
+import { listPiModels } from "./pi-launch";
 import type { ProviderRunInput } from "@chrona/contracts/steward";
 
 // Only fake subprocesses, never the installed model runner. Temp artifacts deliberately
@@ -277,14 +277,27 @@ describe("Pi RPC provider", () => {
   });
 });
 
-test("content areas are host links under content/ and stale links are replaced", async () => {
-  const f = await fixture();
-  const files = join(f.cwd, "content-files"), old = join(f.cwd, "content-old");
-  await mkdir(files); await mkdir(old); await writeFile(join(files, "a.md"), "hi\n");
-  prepareContent({ ...f.input, content: [{ name: "old", dir: old, writable: true }] });
-  prepareContent({ ...f.input, content: [{ name: "files", dir: files, writable: false }] });
-  expect(await readFile(join(f.input.cwd, "content", "files", "a.md"), "utf8")).toBe("hi\n");
-  expect(existsSync(join(f.input.cwd, "content", "old"))).toBe(false);
+test("[KERNEL-200] Pi leaves project content and its symlinks intact on start, resume and stop", async () => {
+  const f = await fixture("resume");
+  const content = join(f.cwd, "content");
+  const first = await f.provider.start(f.input).done;
+  expect(first.outcome).toBe("finished");
+  expect(first.sessionId).toBeString();
+  expect(existsSync(content)).toBe(false);
+
+  const files = join(f.cwd, "my-documents");
+  await mkdir(files); await mkdir(content);
+  await writeFile(join(files, "a.md"), "hi\n");
+  await symlink(files, join(content, "documents"), process.platform === "win32" ? "junction" : "dir");
+  const target = await readlink(join(content, "documents"));
+  const resumed = { ...f.input, sessionId: first.sessionId, deadline: new Date(Date.now() + 4000) };
+  expect(await f.provider.start({ ...resumed, runId: "resume" }).done).toMatchObject({ outcome: "finished", error: null });
+  const stopping = f.provider.start({ ...resumed, runId: "stop", prompt: "Stop this turn", deadline: new Date(Date.now() + 4000) });
+  await until(async () => (await f.commands()).some(command => command.type === "prompt" && command.message === "Stop this turn"));
+  await stopping.abort();
+  expect(await stopping.done).toMatchObject({ outcome: "failed" });
+  expect(await readlink(join(content, "documents"))).toBe(target);
+  expect(await readFile(join(content, "documents", "a.md"), "utf8")).toBe("hi\n");
 });
 
 describe("Pi Agent resume", () => {
