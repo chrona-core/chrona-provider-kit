@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { runtimeStartSchema, runtimeOutcomeSchema, type ProviderAdapter, type ProviderRunInput, type RuntimeStart } from "@chrona/contracts/steward";
+import { runtimeStartSchema, runtimeOutcomeSchema, type ProviderAdapter, type ProviderRunInput, type RuntimeStart } from "../../../internal/contracts/src/steward/index";
 import { transcriptRedactor } from "./adapter/transcript-redaction";
 import { writeJournal } from "./journal";
 import { currentHostGeneration, hostStopped } from "./host-recovery";
 import { launchConfigurationSchema, type LaunchConfiguration } from "./configuration-schema";
-import { runtimeCompletionSchema } from "@chrona/contracts/steward";
+import { runtimeCompletionSchema } from "../../../internal/contracts/src/steward/index";
 import { completionInput } from "./configuration-schema";
 import { completionHandle, type CompletionResult, type PrepareCompletion } from "./completions";
 

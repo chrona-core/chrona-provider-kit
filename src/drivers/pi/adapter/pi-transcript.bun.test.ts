@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { appendFile, mkdir, mkdtemp, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { moduleEventReplySchema, type ProviderTranscriptItem } from "@chrona/contracts/steward";
+import { moduleEventReplySchema, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
 import fc from "fast-check";
 import { piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
 

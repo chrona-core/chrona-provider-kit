@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { runtimeToolCallSchema, type RuntimeStart } from "@chrona/contracts/steward";
+import { runtimeToolCallSchema, type RuntimeStart } from "../../internal/contracts/src/steward/index";
 import { z } from "zod";
 import { ProviderError } from "./operations";
 

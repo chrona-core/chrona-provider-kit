@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentHookContribution } from "@chrona/contracts/steward";
+import { agentHookContribution } from "../../internal/contracts/src/steward/index";
 import type { AgentDriver, ToolResult } from "../driver";
 import type { TurnCallbacks } from "../shell/native-turn";
 import { digestOf, ProviderError } from "../shell/operations";

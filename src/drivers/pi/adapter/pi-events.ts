@@ -1,5 +1,5 @@
-import { providerQuestionSchema, providerUsageSchema, type ProviderProgress, type ProviderUsage, type ProviderRunInput, type ProviderQuestion, type ProviderAnswer } from "@chrona/contracts/steward";
-import { providerText, safeProviderQuestion, validProviderAnswer } from "@chrona/domain/steward/provider";
+import { providerQuestionSchema, providerUsageSchema, type ProviderProgress, type ProviderUsage, type ProviderRunInput, type ProviderQuestion, type ProviderAnswer } from "../../../../internal/contracts/src/steward/index";
+import { providerText, safeProviderQuestion, validProviderAnswer } from "../../../../internal/domain/src/steward/provider";
 
 function providerToolPhase(name: unknown): ProviderProgress {
   const tool = typeof name === "string" && /^[\w:.-]{1,100}$/.test(name) ? name : null;

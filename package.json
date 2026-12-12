@@ -1,6 +1,6 @@
 {
-  "name": "@chrona/provider-kit",
-  "version": "0.1.1",
+  "name": "@chrona-org/provider-kit",
+  "version": "0.2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -33,15 +33,16 @@
     "./transport/preview-bridge": "./src/transport/preview-bridge.ts",
     "./transport/remote-client": "./src/transport/remote-client.ts",
     "./transport/remote-daemon": "./src/transport/remote-daemon.ts",
-    "./transport/remote-protocol": "./src/transport/remote-protocol.ts"
+    "./transport/remote-protocol": "./src/transport/remote-protocol.ts",
+    "./contracts": "./internal/contracts/src/steward/index.ts",
+    "./contracts/LICENSE": "./internal/contracts/LICENSE",
+    "./process": "./internal/process/packages/process/src/index.ts",
+    "./process/build-helper": "./internal/process/packages/process/scripts/build-helper.ts",
+    "./process/native/posix": "./internal/process/packages/process/native/guardian.c"
   },
   "dependencies": {
     "zod": "4.6.7",
-    "@chrona/contracts": "0.1.0",
-    "@chrona/domain": "0.1.0",
-    "@chrona/logging": "0.1.0",
-    "@chrona/process": "0.1.0",
-    "@chrona-org/sdk": "0.4.0-rc.1"
+    "@chrona-org/sdk": "0.4.0-rc.2"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",
@@ -50,11 +51,18 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepare:inputs": "bun prepare-inputs.ts"
   },
   "license": "MIT",
   "files": [
     "src",
-    "LICENSE"
-  ]
+    "LICENSE",
+    "internal",
+    "!src/**/*.test.ts",
+    "!src/**/*.fixture.ts"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

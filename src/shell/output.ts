@@ -1,5 +1,5 @@
-import type { ProviderOutput } from "@chrona/contracts/steward";
-import { providerText } from "@chrona/domain/steward/provider";
+import type { ProviderOutput } from "../../internal/contracts/src/steward/index";
+import { providerText } from "../../internal/domain/src/steward/provider";
 
 /** Coalesce UI text before crossing the process boundary. Completed items remain in the Provider transcript. */
 export function createOutput(publish: (value: ProviderOutput) => Promise<unknown>, report: (error: unknown) => void,

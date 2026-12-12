@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "../../internal/contracts/src/steward/index";
 
 export type ProviderTool = { input: z.ZodObject; output: z.ZodType; readOnly?: true; visibility?: "kernel" | "owner"; description?: string; agentTool?: false };
 type Manifest = z.input<typeof moduleManifestSchema>;

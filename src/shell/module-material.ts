@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { isModuleMaterialPath, MODULE_MATERIAL_FILE, parseModuleMaterial, type ModuleMaterial } from "@chrona/contracts/module-material";
+import { isModuleMaterialPath, MODULE_MATERIAL_FILE, parseModuleMaterial, type ModuleMaterial } from "../../internal/contracts/src/steward/module-material";
 
 export async function stageModuleMaterial(directory: string, input: {
   sourceDirectory: string;

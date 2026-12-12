@@ -9,7 +9,7 @@ import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, st
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { redact, redactTranscript } from "../shell/redaction";
-import { clipSubagentProjection } from "@chrona/contracts/steward";
+import { clipSubagentProjection } from "../../internal/contracts/src/steward/index";
 import { directoryArgs, driverLabels, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput, type RemoteDriver } from "./remote-protocol";
 
 const hash = (text: string) => createHash("sha256").update(text).digest();

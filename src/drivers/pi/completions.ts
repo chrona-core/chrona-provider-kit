@@ -1,5 +1,5 @@
-import type { ProviderAdapter } from "@chrona/contracts/steward";
-import { runtimeCompletionSchema } from "@chrona/contracts/steward";
+import type { ProviderAdapter } from "../../../internal/contracts/src/steward/index";
+import { runtimeCompletionSchema } from "../../../internal/contracts/src/steward/index";
 import { transcriptRedactor } from "./adapter/transcript-redaction";
 import type { z } from "zod";
 import type { completionInput } from "./configuration-schema";

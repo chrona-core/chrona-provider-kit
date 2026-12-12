@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { runtimeBatchDetailsSchema, type ProviderTranscriptItem } from "@chrona/contracts/steward";
+import { runtimeBatchDetailsSchema, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
 import { transcriptRedactor, PI_TRANSCRIPT_MAX_BYTES } from "./transcript-redaction";
 import { piSubagentCompletions } from "./subagent-transcript";
 

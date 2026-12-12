@@ -1,6 +1,6 @@
 import { lstat, mkdir, open, realpath, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { requireSupervisedStop, readStopReceipt, spawnSupervised } from "@chrona/process";
+import { requireSupervisedStop, readStopReceipt, spawnSupervised } from "../../internal/process/packages/process/src/index";
 import { digestOf } from "../shell/operations";
 import { operationId, sha256 } from "./remote-protocol";
 

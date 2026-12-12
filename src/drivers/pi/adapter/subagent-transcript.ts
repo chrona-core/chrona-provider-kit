@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
-import { clipSubagentProjection, type ProviderTranscriptItem, type SubagentProjection, type SubagentStepSummary } from "@chrona/contracts/steward";
+import { clipSubagentProjection, type ProviderTranscriptItem, type SubagentProjection, type SubagentStepSummary } from "../../../../internal/contracts/src/steward/index";
 import { transcriptRedactor, PI_TRANSCRIPT_MAX_BYTES } from "./transcript-redaction";
 
 const identity = z.string().min(1).max(128);

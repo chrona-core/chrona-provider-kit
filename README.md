@@ -10,4 +10,4 @@ bun run typecheck
 bun test
 ```
 
-Pi, Codex, Antigravity and Remote build against the versioned `@chrona/provider-kit` package. Use `bun pm pack --ignore-scripts` to produce its npm tarball. An npm-compatible registry must provide the exact packages locked in `bun.lock`. For an isolated build, configure the `@chrona` and `@chrona-org` scopes in Bun to point to a local registry serving the same package bytes.
+Pi, Codex, Antigravity and Remote use the public @chrona-org/provider-kit package. Run bun run pack:provider-inputs in Chrona (8df71fd8), then bun run prepare:inputs in this checkout. Alternatively pass the directory containing the four verified archives to prepare:inputs. Run bun install --frozen-lockfile, bun run typecheck and bun test before packing with bun pm pack --ignore-scripts. Only zod and @chrona-org/sdk are runtime package dependencies.

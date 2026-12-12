@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPiProvider, createPiSessions } from "./pi-provider";
 import { launchPiProcess } from "./pi-process";
-import type { ProviderRunInput } from "@chrona/contracts/steward";
-import { buildProcessHelper } from "@chrona/process/build-helper";
+import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
+import { buildProcessHelper } from "../../../../internal/process/packages/process/scripts/build-helper";
 
 const darwin = process.platform === "darwin";
 

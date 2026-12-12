@@ -1,4 +1,4 @@
-import { runtimeToolCallSchema, type RuntimeStart } from "@chrona/contracts/steward";
+import { runtimeToolCallSchema, type RuntimeStart } from "../../internal/contracts/src/steward/index";
 import type { z } from "zod";
 import { namespaceAliases } from "./tool-namespace";
 

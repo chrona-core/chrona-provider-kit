@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { ProviderEvents, ProviderRunInput } from "@chrona/contracts/steward";
+import type { ProviderEvents, ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 import { createPiProvider } from "./pi-provider";
 import { PiRawRecords } from "./pi-native";
 

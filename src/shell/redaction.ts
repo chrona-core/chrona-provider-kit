@@ -1,4 +1,4 @@
-import { redactSensitiveText } from "@chrona/logging/redaction";
+import { redactSensitiveText } from "../../internal/logging/src/redaction";
 
 export function redact(text: string, secrets: readonly string[] = [], limit = 2000) {
   const withoutSecrets = secrets.reduce((out, value) => value ? out.replaceAll(value, "[redacted]") : out, text);

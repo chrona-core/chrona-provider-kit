@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { connectLoopbackChannel } from "@chrona-org/sdk/transport";
-import type { RuntimeStart, runtimeToolCallSchema } from "@chrona/contracts/steward";
+import type { RuntimeStart, runtimeToolCallSchema } from "../../../../internal/contracts/src/steward/index";
 import type { z } from "zod";
 import { namespaceAliases } from "../../../shell/tool-namespace";
 

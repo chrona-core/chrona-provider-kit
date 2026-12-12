@@ -3,7 +3,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createPiProvider } from "./pi-provider";
-import type { ProviderAnswer, ProviderEvents, ProviderRunInput } from "@chrona/contracts/steward";
+import type { ProviderAnswer, ProviderEvents, ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 async function fixture(method = "confirm", unavailableStats = false, sensitive = false) {
   const cwd = await mkdtemp(join(tmpdir(), "chrona-pi-events-")), profile = await mkdtemp(join(tmpdir(), "chrona-pi-events-profile-"));
   const command = join(cwd, "fake-pi"), bridge = join(cwd, "bridge.ts"); await writeFile(bridge, "");

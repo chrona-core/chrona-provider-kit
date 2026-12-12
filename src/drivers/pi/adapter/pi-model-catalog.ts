@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { THINKING_LEVELS, providerModelsV1 } from "@chrona/contracts/steward";
+import { THINKING_LEVELS, providerModelsV1 } from "../../../../internal/contracts/src/steward/index";
 import { inspectPiLaunch, piEnvironment, piLaunchConfig, type PiProviderOptions } from "./pi-launch";
 import { launchPiProcess } from "./pi-process";
 

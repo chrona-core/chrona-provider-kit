@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPiResources, resourceVersionError } from "./pi-resources";
 import { inspectPiLaunch, piArguments, piLaunchConfig } from "./pi-launch";
-import type { ProviderRunInput } from "@chrona/contracts/steward";
+import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 async function fixture() {

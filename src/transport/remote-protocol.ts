@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema, subagentProjectionSchema } from "@chrona/contracts/steward";
+import { runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema, subagentProjectionSchema } from "../../internal/contracts/src/steward/index";
 
 export const remoteDriver = z.enum(["pi", "codex"]);
 export type RemoteDriver = z.infer<typeof remoteDriver>;

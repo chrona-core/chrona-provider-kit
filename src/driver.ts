@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ProviderAdapter } from "@chrona/contracts/steward";
+import type { ProviderAdapter } from "../internal/contracts/src/steward/index";
 import type { remoteRun, remoteEvent, remoteOutcome, remoteHealth, toolResultInput } from "./transport/remote-protocol";
 
 export type RemoteRun = z.infer<typeof remoteRun>;

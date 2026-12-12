@@ -1,12 +1,12 @@
 import { createOutput } from "../../../shell/output";
 import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { providerText } from "@chrona/domain/steward/provider";
+import { providerText } from "../../../../internal/domain/src/steward/provider";
 import { PiEvents } from "./pi-events";
 import { PiRawRecords, nativeError, nativeRequest, nativeResponse, piRunInput, promptCommands } from "./pi-native";
 import { validatePiSessionResume } from "./pi-session-resume";
 import { piTranscript, PI_TRANSCRIPT_MAX_BYTES } from "./pi-transcript";
-import { runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
+import { runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
 import { createLoopbackChannel, type LoopbackChannel } from "@chrona-org/sdk/transport";
 import { createPiCompletion } from "./pi-completion";
 import { launchPiProcess, type PiProcess } from "./pi-process";

@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ProcessStopUnknownError } from "@chrona/process";
-import { buildProcessHelper } from "@chrona/process/build-helper";
+import { ProcessStopUnknownError } from "../../../../internal/process/packages/process/src/index";
+import { buildProcessHelper } from "../../../../internal/process/packages/process/scripts/build-helper";
 import { launchPiProcess } from "./pi-process";
 
 const fixture = join(import.meta.dir, "pi-process.fixture.ts");

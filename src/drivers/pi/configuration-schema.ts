@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { transcriptRedactor } from "./adapter/transcript-redaction";
-import { THINKING_LEVELS } from "@chrona/contracts/steward";
+import { THINKING_LEVELS } from "../../../internal/contracts/src/steward/index";
 
 const sourceSchema = z.enum(["configuration", "host", "profile", "pi-default"]);
 export const profileSourceSchema = z.enum(["configuration", "host.agentDir", "env.PI_CODING_AGENT_DIR", "default.HOME/.pi/agent"]);

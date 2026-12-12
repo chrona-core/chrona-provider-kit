@@ -1,4 +1,4 @@
-import { providerModelsV1 } from "@chrona/contracts/steward";
+import { providerModelsV1 } from "../../internal/contracts/src/steward/index";
 import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";

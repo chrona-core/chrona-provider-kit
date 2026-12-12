@@ -1,5 +1,5 @@
-import { providerText } from "@chrona/domain/steward/provider";
-import type { ProviderRunInput } from "@chrona/contracts/steward";
+import { providerText } from "../../../../internal/domain/src/steward/provider";
+import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 import type { PiProviderOptions } from "./pi-launch";
 
 type RecordValue = Record<string, unknown>;

@@ -1,11 +1,11 @@
-import { agentHookContribution } from "@chrona/contracts/steward";
+import { agentHookContribution } from "../../../internal/contracts/src/steward/index";
 import { randomUUID } from "node:crypto";
 import { hostname, platform } from "node:os";
 import { createPiSessions } from "./adapter/index";
 import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
 import { piTranscriptPage } from "./adapter/pi-transcript";
 import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
-import type { SubagentProjection } from "@chrona/contracts/steward";
+import type { SubagentProjection } from "../../../internal/contracts/src/steward/index";
 import { findPiSessionFile } from "./adapter/pi-session-resume";
 import { piModelCatalog } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";

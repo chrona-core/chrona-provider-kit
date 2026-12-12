@@ -5,11 +5,7 @@
     "": {
       "name": "@chrona/provider-kit",
       "dependencies": {
-        "@chrona-org/sdk": "0.4.0-rc.1",
-        "@chrona/contracts": "0.1.0",
-        "@chrona/domain": "0.1.0",
-        "@chrona/logging": "0.1.0",
-        "@chrona/process": "0.1.0",
+        "@chrona-org/sdk": "0.4.0-rc.2",
         "zod": "4.6.7",
       },
       "devDependencies": {
@@ -20,15 +16,7 @@
     },
   },
   "packages": {
-    "@chrona-org/sdk": ["@chrona-org/sdk@0.4.0-rc.1", "", {}, "sha512-56NNIUiMHJPW1dpAM2pbjk7wGhWGEewGviuLk7KBlXXnx4Cp8+q65Lp6vUmOja8tZ3dFG9XBDEghmtabQ4RbtA=="],
-
-    "@chrona/contracts": ["@chrona/contracts@0.1.0", "", { "dependencies": { "zod": "^4.6.6" } }, "sha512-MbHaibr1xYfIuh0cR36mTiPRgXPLWNeUG6i4ShVFxHiX4ME0Uh3oVRmC6KtOSSsbOEGRVYXJqDOZ5nAwhG0RQg=="],
-
-    "@chrona/domain": ["@chrona/domain@0.1.0", "", { "dependencies": { "@chrona/contracts": "0.1.0" } }, "sha512-S1XxK7IAP8uHrDAhLE8VPMuaqNj9NE1+P1Wx97OLahec/gtHL68aEHBnlaLksFQx81VB4jFnP3Hdfuv859FEbg=="],
-
-    "@chrona/logging": ["@chrona/logging@0.1.0", "", {}, "sha512-mqF5zKfbHbwn/wy2GfSkm1FaCCN71fvLLG8SlgqD1HrEKhryaKMpEnQO4wRWG8XpnkSAC6D9rING7nls68IBTA=="],
-
-    "@chrona/process": ["@chrona/process@0.1.0", "", {}, "sha512-Ky/+xr/8QgmEqnuXGeZGkrWbX5I8B8o8BhrerR50KzK8HxlINCxGLrKH3mBvH6v7NP24tbdssttwHS7Kz2gN0w=="],
+    "@chrona-org/sdk": ["@chrona-org/sdk@0.4.0-rc.2", "", {}, "sha512-zEjruoJPv4X0gtpQNYLMhbHD2SmVol/CSkdO9wHhNzgM/+yH6iAeKJdqY+Vriv981DYR0J7DZsspQ1cvJO+YGQ=="],
 
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 

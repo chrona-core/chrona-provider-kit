@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPiProvider } from "./pi-provider";
-import type { ProviderRunInput } from "@chrona/contracts/steward";
+import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 
 const directories: string[] = [];
 afterEach(async () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { agentHookContribution, providerAnswerSchema, runtimeEventSchema, type ProviderQuestion, type RuntimeEvent, type RuntimeStart } from "@chrona/contracts/steward";
+import { agentHookContribution, providerAnswerSchema, runtimeEventSchema, type ProviderQuestion, type RuntimeEvent, type RuntimeStart } from "../../internal/contracts/src/steward/index";
 import { z } from "zod";
 import { ProviderError } from "./operations";
 import type { TurnCallbacks } from "./native-turn";

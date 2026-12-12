@@ -2,7 +2,7 @@
 
 > **规范依据**：本文件遵循 `Chrona/docs/specs/README.md` 中的预期表现表规范。只描述外部可观测行为，后续测试标题引用 `[PKIT-NNN]`。
 
-- **模块 / 子系统**：`@chrona/provider-kit`
+- **模块 / 子系统**：`@chrona-org/provider-kit`
 - **仓库位置**：`chrona-provider-kit`
 - **ID 前缀**：`PKIT`
 - **最近核对**：2026-12-05（commit: `9edc11c`，含当前工作区未提交改动）
@@ -47,6 +47,7 @@
 | PKIT-026 | 执行环境或 Provider RPC 因非公开原因失败 | 查询错误与日志 | 公开错误保留类别，敏感后端细节经过脱敏；受支持的失败日志有组件、事件及原因 | 模块 runtime 目前部分兜底日志只有事件字段，期望失败原因有界且脱敏后可诊断 | `Unit` / `Integration` 待补共享 runtime 失败原因日志的实现及断言；completion 日志已有 `src/drivers/pi/adapter/pi-completion.bun.test.ts` — `unverified version fails with a logged reason` | `planned` |
 | PKIT-027 | 远端 Pi 会话已建立且连接主机有授权工具 / hook | 处理工具结果、读取实时及持久历史 | 工具结果对应原会话和调用，实时文本与已完成日志按会话关联，续接不重复旧历史 | 重复已投递结果不得重复完成；同上下文并发会话不可用；异常或掉线未确认效果保持原身份 | `Integration` `../chrona-module-remote/daemon.test.ts`（`[PKIT-027]`，发行 daemon 运行真实 `createPiDriver` 与模拟 Pi 进程，验证 hook 参考、工具结果重投及身份、实时与持久记录、续接、上下文竞争及掉线恢复） | `tested` |
 | PKIT-028 | daemon 的 Pi 驱动已提供当前健康与目录策略 | 查询远端健康 | 返回驱动可用状态、协议能力、工作区及明确的 restricted/unrestricted 目录策略，保留可选启动 hook 声明 | 驱动不可用时健康反映不可用原因；健康查询无需启动会话或读取模型目录 | `Integration` `../chrona-module-pi/registration.bun.test.ts` — `remote Pi health maps availability and directory policy to its supported capabilities` | `tested` |
+| PKIT-029 | 在独立目录安装 npm 包 | 导入 Provider Kit、契约和进程工具 | 能解析内置实现 | 拒绝哈希不符的构建输入 | `package.bun.test.ts` | `tested` |
 
 ## 3. 模块级不变量与状态转换
 

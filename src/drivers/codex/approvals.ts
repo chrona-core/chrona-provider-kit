@@ -1,4 +1,4 @@
-import type { ProviderEvents, ProviderQuestion } from "@chrona/contracts/steward";
+import type { ProviderEvents, ProviderQuestion } from "../../../internal/contracts/src/steward/index";
 import { z } from "zod";
 
 const text = z.string().nullish();

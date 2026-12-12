@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { requireSupervisedStop, spawnSupervised } from "@chrona/process";
+import { requireSupervisedStop, spawnSupervised } from "../../../../internal/process/packages/process/src/index";
 
 /** Trusted local composition only; never populated from a run request. */
 export type PiProcessInput = { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; timeoutMs?: number; helperPath?: string };

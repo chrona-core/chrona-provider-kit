@@ -1,4 +1,4 @@
-import { redactSensitiveText } from "@chrona/logging/redaction";
+import { redactSensitiveText } from "../../../../internal/logging/src/redaction";
 
 /** Leave room below the 256 KiB module result bound, including cursors and gaps. */
 export const PI_TRANSCRIPT_MAX_BYTES = 192 * 1024;

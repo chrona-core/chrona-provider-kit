@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { piModelCatalog } from "./pi-model-catalog";
 import { createPiProvider } from "./pi-provider";
 import { listPiModels } from "./pi-launch";
-import type { ProviderRunInput } from "@chrona/contracts/steward";
+import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 
 // Only fake subprocesses, never the installed model runner. Temp artifacts deliberately
 // remain in OS temp (worker task forbids deletions).

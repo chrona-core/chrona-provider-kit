@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { THINKING_LEVELS, ProviderRunInput } from "@chrona/contracts/steward";
+import type { THINKING_LEVELS, ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
 import { modernPi, readPiResources, resourceVersionError, supportsLivePiTools, type PiResources } from "./pi-resources";
 import { launchPiProcess, type PiProcess, type PiProcessInput } from "./pi-process";

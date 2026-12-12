@@ -1,4 +1,4 @@
-import { agentProviderRegisterInput, type AgentProviderRegistration } from "@chrona/contracts/steward";
+import { agentProviderRegisterInput, type AgentProviderRegistration } from "../../internal/contracts/src/steward/index";
 
 export function createRegistrationManager<T>(archive: () => Promise<T>, publish: (value: T) => Promise<void>) {
   let pending = Promise.resolve();
