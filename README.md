@@ -10,4 +10,4 @@ bun run typecheck
 bun test
 ```
 
-Pi, Codex, Antigravity and Remote use the public @chrona-org/provider-kit package. Run bun run pack:provider-inputs in Chrona (8df71fd8), then bun run prepare:inputs in this checkout. Alternatively pass the directory containing the four verified archives to prepare:inputs. Run bun install --frozen-lockfile, bun run typecheck and bun test before packing with bun pm pack --ignore-scripts. Only zod and @chrona-org/sdk are runtime package dependencies.
+Pi, Codex, Antigravity and Remote use the public @chrona-org/provider-kit package. Run bun run pack:provider-inputs in Chrona (8df71fd8), then bun run prepare:inputs in this checkout. Alternatively pass the directory containing the four verified archives to prepare:inputs. Run bun install --frozen-lockfile, bun run typecheck and bun test before packing with bun pm pack --ignore-scripts. Only zod and @chrona-org/sdk are runtime package dependencies. Push `provider-kit-v<version>` to publish a new version. Run `npm-publish.yml` manually for a dry run.
