@@ -41,6 +41,39 @@ test("preview bridge bounds pending references and consumes only a valid GET onc
   }
 });
 
+test("authenticated preview grants expire and redeem once with the supplied credential", async () => {
+  const bridge = createPreviewBridge();
+  const clock = spyOn(Date, "now");
+  const now = Date.now();
+  clock.mockReturnValue(now);
+  const token = "1".repeat(64);
+  let reads = 0;
+  try {
+    const grant = async (credential: string) => {
+      const { port } = await bridge.inspect(2, { action: "stat", path: "report.txt", token: credential }, async () => {
+        reads++;
+        return new Response("fixture");
+      });
+      return `http://127.0.0.1:${port}/file`;
+    };
+    const url = await grant(token);
+    const headers = { authorization: `Bearer ${token}` };
+    expect((await fetch(url)).status).toBe(404);
+    expect((await fetch(url, { headers: { authorization: `Bearer ${"2".repeat(64)}` } })).status).toBe(404);
+    expect((await fetch(url, { method: "POST", headers })).status).toBe(404);
+    const responses = await Promise.all([fetch(url, { headers }), fetch(url, { headers })]);
+    expect(responses.map(response => response.status).sort()).toEqual([200, 404]);
+    expect(await responses.find(response => response.ok)!.text()).toBe("fixture");
+    const expired = await grant(token);
+    clock.mockReturnValue(now + 15_000);
+    expect((await fetch(expired, { headers })).status).toBe(404);
+    expect(reads).toBe(1);
+  } finally {
+    clock.mockRestore();
+    bridge.stop();
+  }
+});
+
 const previewOnly: AgentDriver = {
   async health() { throw new Error("Unexpected health request"); },
   async listModels() { throw new Error("Unexpected models request"); },

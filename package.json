@@ -1,10 +1,60 @@
 {
   "name": "@chrona/provider-kit",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.1.1",
   "type": "module",
-  "exports": "./src/index.ts",
-  "dependencies": { "zod": "4.6.7" },
-  "devDependencies": { "@types/bun": "^1.3.0", "fast-check": "3.23.2", "typescript": "^5.9.3" },
-  "scripts": { "test": "bun test", "typecheck": "tsc --noEmit" }
+  "exports": {
+    ".": "./src/index.ts",
+    "./LICENSE": "./LICENSE",
+    "./driver": "./src/driver.ts",
+    "./drivers/codex": "./src/drivers/codex/index.ts",
+    "./drivers/pi": "./src/drivers/pi/index.ts",
+    "./drivers/pi/adapter/index": "./src/drivers/pi/adapter/index.ts",
+    "./drivers/pi/adapter/pi-model-catalog": "./src/drivers/pi/adapter/pi-model-catalog.ts",
+    "./drivers/pi/adapter/pi-provider": "./src/drivers/pi/adapter/pi-provider.ts",
+    "./drivers/pi/adapter/pi-resources": "./src/drivers/pi/adapter/pi-resources.ts",
+    "./drivers/pi/adapter/pi-transcript": "./src/drivers/pi/adapter/pi-transcript.ts",
+    "./drivers/pi/adapter/subagent-transcript": "./src/drivers/pi/adapter/subagent-transcript.ts",
+    "./drivers/pi/completions": "./src/drivers/pi/completions.ts",
+    "./drivers/pi/configuration-schema": "./src/drivers/pi/configuration-schema.ts",
+    "./drivers/pi/host-recovery": "./src/drivers/pi/host-recovery.ts",
+    "./drivers/pi/journal": "./src/drivers/pi/journal.ts",
+    "./drivers/pi/operations": "./src/drivers/pi/operations.ts",
+    "./drivers/pi/resources/chrona-tools": "./src/drivers/pi/resources/chrona-tools.ts",
+    "./shell/manifest": "./src/shell/manifest.ts",
+    "./shell/module-material": "./src/shell/module-material.ts",
+    "./shell/native-plugin-material": "./src/shell/native-plugin-material.ts",
+    "./shell/native-turn": "./src/shell/native-turn.ts",
+    "./shell/operations": "./src/shell/operations.ts",
+    "./shell/output": "./src/shell/output.ts",
+    "./shell/registration": "./src/shell/registration.ts",
+    "./transport/directories": "./src/transport/directories.ts",
+    "./transport/files": "./src/transport/files.ts",
+    "./transport/local": "./src/transport/local.ts",
+    "./transport/preview-bridge": "./src/transport/preview-bridge.ts",
+    "./transport/remote-client": "./src/transport/remote-client.ts",
+    "./transport/remote-daemon": "./src/transport/remote-daemon.ts",
+    "./transport/remote-protocol": "./src/transport/remote-protocol.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7",
+    "@chrona/contracts": "0.1.0",
+    "@chrona/domain": "0.1.0",
+    "@chrona/logging": "0.1.0",
+    "@chrona/process": "0.1.0",
+    "@chrona-org/sdk": "0.4.0-rc.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "fast-check": "3.23.2",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "files": [
+    "src",
+    "LICENSE"
+  ]
 }

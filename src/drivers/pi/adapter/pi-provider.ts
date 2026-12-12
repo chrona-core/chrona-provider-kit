@@ -1,3 +1,4 @@
+import { createOutput } from "../../../shell/output";
 import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { providerText } from "@chrona/domain/steward/provider";
@@ -6,10 +7,12 @@ import { PiRawRecords, nativeError, nativeRequest, nativeResponse, piRunInput, p
 import { validatePiSessionResume } from "./pi-session-resume";
 import { piTranscript, PI_TRANSCRIPT_MAX_BYTES } from "./pi-transcript";
 import { runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, type ProviderTranscriptItem } from "@chrona/contracts/steward";
-import { createLoopbackChannel, type LoopbackChannel } from "chrona/transport";
+import { createLoopbackChannel, type LoopbackChannel } from "@chrona-org/sdk/transport";
 import { createPiCompletion } from "./pi-completion";
 import { launchPiProcess, type PiProcess } from "./pi-process";
-import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, prepareContent, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
+import { supportsLivePiTools } from "./pi-resources";
+import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
+import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
 export type { PiProviderOptions } from "./pi-launch";
 
 type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
@@ -91,6 +94,7 @@ class PiRun {
   private boundTools: string | null = null;
   private readonly toolCalls = new Set<Promise<void>>();
   private reusable = true;
+  private nativeTurnAbort = false;
   private events: PiEvents | undefined;
   private raw: PiRawRecords | undefined;
   private secrets: string[] = [];
@@ -112,6 +116,7 @@ class PiRun {
   private startup: Promise<void> = Promise.resolve();
   private resourcesReady: Promise<void> = Promise.resolve();
   private cancellation: Result | null = null;
+  private abortRequest?: Promise<RecordValue | undefined>;
   private closing: Result | null = null;
   private settled = false;
   private stderr = "";
@@ -163,7 +168,7 @@ class PiRun {
     void (async () => {
       await bounded(this.events?.close() ?? Promise.resolve(), 1000).catch(() => {});
       let error: string | undefined;
-      try { await this.raw?.close(); }
+      try { await this.raw?.close(); await this.output?.close(); }
       catch (cause) { error = cause instanceof Error ? this.redact(cause.message) : "Pi raw event stream is incomplete"; }
       this.complete(error ? { ...result, outcome: "failed", error } : result);
     })();
@@ -239,7 +244,7 @@ class PiRun {
     } else this.stop(this.modelError ? "failed" : "finished", this.modelError);
   }
   private async park(session: Session, sessions: Sessions, id: string, version: number) {
-    this.closing = { outcome: "finished", sessionId: id, error: null };
+    this.closing = this.cancellation ? { ...this.cancellation, sessionId: id } : { outcome: "finished", sessionId: id, error: null };
     try {
       if (this.toolChannel) await this.bindTools(null);
       await bounded(Promise.all(this.toolCalls), 1000);
@@ -261,7 +266,7 @@ class PiRun {
     session.idleTimer.unref();
     const reusable = [...sessions.values()].filter(value => !value.stopping);
     if (reusable.length > 16) discard(reusable[0]!);
-    this.closing.stopEvidence = "provider_idle";
+    this.closing.stopEvidence = this.cancellation ? "turn_cancelled" : "provider_idle";
     this.finalize();
   }
   private async collectUsage(cancelling = false) {
@@ -278,25 +283,44 @@ class PiRun {
     clearTimeout(this.poll);
     this.poll = setTimeout(() => { void this.checkEnd(); }, delay);
   }
-  private async abortWith(outcome: "failed" | "timed_out", error = outcome === "timed_out" ? "Pi deadline exceeded" : "Pi run aborted") {
-    let response: RecordValue | undefined;
-    if (!this.inactive()) {
-      this.cancellation = { outcome, error, sessionId: this.sessionId };
-      this.sessionSettled = false; this.epoch++; this.events?.interrupt();
+  private async abortWith(outcome: "failed" | "timed_out", error = outcome === "timed_out" ? "Pi deadline exceeded" : "Pi run aborted", retain = false) {
+    if (this.abortRequest) return this.abortRequest;
+    if (this.inactive()) { await this.done; return; }
+    this.cancellation = { outcome, error, sessionId: this.sessionId };
+    this.sessionSettled = false;
+    this.epoch++;
+    this.events?.interrupt();
+    const request = (async () => {
       await this.startup;
+      let response: RecordValue | undefined;
       if (this.child && !this.closing && !this.settled) {
+        const keep = retain && this.reusable && this.session && this.sessions && this.sessionId && this.nativeTurnAbort;
         try {
-          // abort can resume queued work. Never send it unless clearing succeeded.
+          // Pi may resume queued input after aborting unless the queue was cleared.
           await bounded(this.send("clear_queue", {}, true));
-          response = await bounded(this.send("abort", {}, true, true));
+          response = await bounded(this.send("abort", {}, true, true), keep ? this.nativeTimeoutMs : 250);
+          if (response.success !== true) throw new Error("Pi rejected turn cancellation");
           await this.collectUsage(true);
-        } catch { /* Close/kill instead. Chrona retains the persisted user input. */ }
+          if (keep) {
+            const state = await bounded(this.send("get_state", {}, true));
+            if (state.sessionId !== this.sessionId || state.isStreaming !== false || state.isCompacting === true ||
+              state.pendingMessageCount !== 0 || this.asyncSubagents.size) throw new Error("Pi has not confirmed the turn stopped");
+            await this.park(this.session!, this.sessions!, this.sessionId!, this.epoch);
+            await this.done;
+            return response;
+          }
+        } catch (cause) {
+          if (keep && !this.settled) throw nativeError("unknown", "Pi turn stop is unconfirmed");
+          console.error(JSON.stringify({ component: "pi", event: "abort_failed", error: this.redact(String(cause)) }));
+        }
       }
       this.stop(outcome, error);
-    }
-    if (!this.settled && this.closing && this.child) this.closeChild();
-    await this.done;
-    return response;
+      if (!this.settled && this.closing && this.child) this.closeChild();
+      await this.done;
+      return response;
+    })();
+    this.abortRequest = request;
+    return request;
   }
   private response(event: RecordValue) {
     const request = this.pending.get(String(event.id));
@@ -352,7 +376,9 @@ class PiRun {
     if (this.inactive() || !this.child) return Promise.reject(new Error("Pi run is not active"));
     return new Promise((resolveWrite, reject) => this.child!.stdin.write(`${JSON.stringify(record)}\n`, error => error ? reject(error) : resolveWrite()));
   }
+  private output?: ReturnType<typeof createOutput>;
   private clearLiveReply() {
+    this.output?.finish();
     if (liveReplies.get(this.input.sessionDir)?.owner === this) liveReplies.delete(this.input.sessionDir);
     this.liveText = "";
     this.liveAt = "";
@@ -367,6 +393,7 @@ class PiRun {
       this.clearLiveReply();
       this.liveBlock = block;
     }
+    if (!thinking) this.output?.append(update.delta);
     const limit = 24_000;
     const secrets = this.secrets.filter(Boolean).sort((a, b) => b.length - a.length);
     const capacity = limit + (secrets[0]?.length ?? 0);
@@ -476,7 +503,7 @@ class PiRun {
   }
   private async loadResources(config: PiLaunchConfig) {
     const state = await this.send("get_state");
-    if (this.resumeSessionId !== null && state.sessionId !== this.resumeSessionId) throw new Error("Pi resumed a different session than the requested execution context");
+    if (this.resumeSessionId !== null && state.sessionId !== this.resumeSessionId) throw new Error("Pi resumed a different session than the requested execution context. Start a new conversation.");
     if (this.input.model) {
       const model = object(state.model);
       const selected = this.input.model.includes("/") ? `${model.provider}/${model.id}` : model.id;
@@ -502,7 +529,7 @@ class PiRun {
   }
   private async prompt(config: PiLaunchConfig, warm = false) {
     this.resourcesReady = (async () => {
-      if (this.toolChannel && this.sessions) await this.bindTools(this.input.runId, warm ? undefined : config);
+      if (this.toolChannel && this.sessions) await this.bindTools(this.input.runId, !warm || this.liveTools(config) ? config : undefined);
       await this.loadResources(config);
     })();
     try {
@@ -520,16 +547,19 @@ class PiRun {
       if (this.resumeSessionId !== null) {
         const error = await validatePiSessionResume({ sessionDir: this.input.sessionDir, sessionId: this.resumeSessionId, cwd: this.input.cwd });
         if (this.inactive()) return;
-        if (error) { this.stop("failed", error); return; }
+        if (error) { this.stop("failed", `${error}. Start a new conversation.`); return; }
       }
       const restricted = this.input.providerOptions?.chronaRestrictedDelegation === true;
       const invalid = await inspectPiLaunch(config, false, restricted);
       if (this.inactive()) return;
       if (invalid) { this.stop("unavailable", invalid); return; }
+      this.nativeTurnAbort = config.version !== "0.85.0";
       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
+      const liveTools = this.liveTools(config);
       const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
-        config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources, this.input.content ?? [], Boolean(this.input.beforeAgentStart), this.toolDefinitions()]);
+        config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources,
+        ...(liveTools ? [] : [Boolean(this.input.beforeAgentStart), this.toolDefinitions()])]);
       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
       const warmKey = this.resumeSessionId === null ? null : sessionKey(this.input.sessionDir, this.resumeSessionId);
       const warm = warmKey === null ? undefined : this.sessions?.get(warmKey);
@@ -547,9 +577,8 @@ class PiRun {
         if (this.inactive()) return;
       }
       if (profileOverlaps(config.agentDir, resolve(this.input.cwd))) { this.stop("unavailable", "Pi profile must be separate from the working directory"); return; }
-      if (!restricted && (this.input.resources === "configured" || this.input.content?.length)) prepareContent(this.input);
       let session: Session | undefined;
-      if (this.input.tools?.length || this.input.beforeAgentStart) await this.openToolChannel(config, raw => session?.owner?.receiveTool(raw));
+      if (liveTools || this.input.tools?.length || this.input.beforeAgentStart) await this.openToolChannel(config, raw => session?.owner?.receiveTool(raw));
       if (this.inactive()) return;
       const child = (config.options.launch ?? launchPiProcess)({ file: config.command,
         args: piArguments(config, this.input, this.input.systemPrompt, browser), cwd: resolve(this.input.cwd), helperPath: config.options.processHelper,
@@ -565,6 +594,18 @@ class PiRun {
       this.stop("unavailable", "Could not start Pi");
     }
   }
+  private liveTools(config: PiLaunchConfig) {
+    return supportsLivePiTools(config.version) && this.input.providerOptions?.chronaRestrictedDelegation !== true;
+  }
+  private toolBindingData(config: PiLaunchConfig) {
+    const live = this.liveTools(config);
+    const deferred = this.deferredTools(config);
+    const discovery = this.input.tools?.some(tool => !tool.direct) === true;
+    return { deferred, tools: this.toolDefinitions(), ...(live ? {
+      live, discovery, searchTools: this.input.searchTools === true || discovery,
+      systemPrompt: [this.input.systemPrompt, discovery ? formatDeferredToolPrompt(this.input.tools ?? [], "codemode") : ""].filter(Boolean).join("\n\n"),
+    } : {}) };
+  }
   private toolDefinitions() {
     return this.input.tools?.map(({ reference: _reference, ...definition }) => definition) ?? [];
   }
@@ -578,7 +619,7 @@ class PiRun {
     const channel = await createLoopbackChannel({ onMessage });
     if (this.inactive()) { await channel.close(); return; }
     this.toolChannel = channel;
-    if (!this.sessions) void channel.ready.then(() => channel.send({ deferred: this.deferredTools(config), tools: this.toolDefinitions() })).catch(error => {
+    if (!this.sessions) void channel.ready.then(() => channel.send(this.toolBindingData(config))).catch(error => {
       if (!this.inactive()) this.stop("failed", error instanceof Error ? error.message : "Pi tool channel closed");
     });
   }
@@ -588,7 +629,7 @@ class PiRun {
     const ack = this.toolBinding = Promise.withResolvers<void>();
     try {
       await bounded(channel.ready, 5000);
-      channel.send({ binding, ...(config ? { deferred: this.deferredTools(config), tools: this.toolDefinitions() } : {}) });
+      channel.send({ binding, ...(config ? this.toolBindingData(config) : {}) });
       await bounded(ack.promise, 1000);
     } finally { this.toolBinding = undefined; }
   }
@@ -608,7 +649,11 @@ class PiRun {
     const parsed = runtimeToolCallSchema.safeParse(request);
     if (typeof id !== "string" || !parsed.success) throw new Error("Invalid Pi tool channel request");
     const channel = this.toolChannel!;
-    const call = this.input.callTool!(parsed.data).then(output => {
+    if (!this.input.tools?.some(tool => tool.name === parsed.data.name) || !this.input.callTool) {
+      channel.send({ id, error: "forbidden: Tool is outside the current Chrona Run binding" });
+      return;
+    }
+    const call = this.input.callTool(parsed.data).then(output => {
       if (channel.connected()) channel.send({ id, output });
     }, error => {
       if (channel.connected()) channel.send({ id, error: this.redact(`${object(error).code ?? "failed"}: ${error instanceof Error ? error.message : "Tool call failed"}`) });
@@ -619,6 +664,8 @@ class PiRun {
   start(config: PiLaunchConfig) {
     this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => key.endsWith("API_KEY") && value ? [value] : [])];
     const events = this.input.events;
+    if (events?.output) this.output = createOutput(events.output.bind(events), error =>
+      console.error(JSON.stringify({ component: "pi", event: "output_delivery_failed", error: this.redact(String(error)) })), () => this.secrets);
     if (events?.raw) this.raw = new PiRawRecords(events.raw.bind(events), this.secrets, message => this.stop("failed", message));
     this.events = new PiEvents(this.input, this.secrets, record => this.writeUi(record), message => { void this.abortWith("failed", message).catch(() => {}); });
     if (this.input.deadline !== null) {
@@ -629,9 +676,18 @@ class PiRun {
     this.startup = this.prepare(config);
   }
   private armDeadline() {
-    if (this.inactive() || this.input.deadline === null) return;
+    if (this.settled || this.input.deadline === null) return;
     const remaining = this.input.deadline.getTime() - Date.now();
-    if (remaining <= 0) { void this.abortWith("timed_out").catch(() => {}); return; }
+    if (remaining <= 0) {
+      if (!this.cancellation) { void this.abortWith("timed_out").catch(() => {}); return; }
+      const error = "Pi deadline exceeded";
+      this.cancellation = { outcome: "timed_out", error, sessionId: this.sessionId };
+      if (this.closing && this.child) {
+        this.closing = this.cancellation;
+        this.closeChild();
+      } else this.stop("timed_out", error);
+      return;
+    }
     this.timer = setTimeout(() => this.armDeadline(), Math.min(remaining, 2_147_483_647));
   }
   /** Escape hatch on this exact process. Never replays a request after uncertainty. */
@@ -698,7 +754,8 @@ class PiRun {
     await this.submitPrompt({ message, images: imagesFor(images), streamingBehavior: "steer" });
   }
   async abort() {
-    await this.abortWith("failed");
+    await this.abortWith("failed", undefined, true);
+    if (this.closing?.stopEvidence === "turn_cancelled") return;
     const session = this.session;
     if (session?.parkedRunId === this.input.runId && this.sessions) {
       discard(session);

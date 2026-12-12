@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProcessStopUnknownError } from "@chrona/process";
-import { buildProcessHelper } from "../../../../../Chrona/packages/process/scripts/build-helper";
+import { buildProcessHelper } from "@chrona/process/build-helper";
 import { launchPiProcess } from "./pi-process";
 
 const fixture = join(import.meta.dir, "pi-process.fixture.ts");

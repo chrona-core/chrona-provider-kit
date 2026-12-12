@@ -32,6 +32,7 @@ export function readPiResources(file: string | undefined, profile: string, works
 }
 /** Pi 1.x minor releases keep the RPC contract (semver); 1.3.0 is the first with native builtins. */
 export const modernPi = (version: string) => { const m = /^1\.(\d+)\.\d+$/.exec(version); return !!m && Number(m[1]) >= 3; };
+export const supportsLivePiTools = (version: string) => { const m = /^1\.(\d+)\.\d+$/.exec(version); return !!m && Number(m[1]) >= 9; };
 export function resourceVersionError(resources: PiResources, version: string): string | null {
   if (resources.extensions.some(value => builtins.has(value)) && !modernPi(version)) return "Native Pi builtins require an installed Pi 1.x version of 1.3.0 or later";
   return null;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createPiProvider, createPiSessions } from "./pi-provider";
 import { launchPiProcess } from "./pi-process";
 import type { ProviderRunInput } from "@chrona/contracts/steward";
-import { buildProcessHelper } from "../../../../../Chrona/packages/process/scripts/build-helper";
+import { buildProcessHelper } from "@chrona/process/build-helper";
 
 const darwin = process.platform === "darwin";
 
@@ -24,7 +24,7 @@ async function fixture(mode = "normal") {
   await writeFile(command, `#!${process.execPath}
 import {appendFileSync,writeFileSync} from 'node:fs';
 const mode=${JSON.stringify(mode)};
-const transport=${JSON.stringify(import.meta.resolve("chrona/transport"))};
+const transport=${JSON.stringify(import.meta.resolve("@chrona-org/sdk/transport"))};
 let binding, previousBinding, tools;
 if(mode==='bound-tools'&&process.env.CHRONA_TOOL_CHANNEL){
  const {connectLoopbackChannel}=await import(transport);

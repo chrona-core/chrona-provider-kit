@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createLoopbackChannel } from "chrona/transport";
+import { createLoopbackChannel } from "@chrona-org/sdk/transport";
 import bridge from "../resources/chrona-tools";
 
 test("Pi registers the injected tools and forwards keyed requests over the Run channel", async () => {

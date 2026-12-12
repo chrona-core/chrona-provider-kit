@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { providerAnswerSchema, runtimeEventSchema, type ProviderQuestion, type RuntimeEvent } from "@chrona/contracts/steward";
+import { agentHookContribution, providerAnswerSchema, runtimeEventSchema, type ProviderQuestion, type RuntimeEvent, type RuntimeStart } from "@chrona/contracts/steward";
+import { z } from "zod";
+import { ProviderError } from "./operations";
+import type { TurnCallbacks } from "./native-turn";
 
 export type RuntimeCall = (target: string, args: Record<string, unknown>) => Promise<unknown>;
 export function runtimeBridge(call: RuntimeCall) {
@@ -7,6 +10,19 @@ export function runtimeBridge(call: RuntimeCall) {
   const cancelled = { decision: "cancel" } as const;
   return {
     event,
+    turn(callbackId: string, tools: RuntimeStart["tools"]): TurnCallbacks {
+      return {
+        async instructions() {
+          const contributions = z.array(agentHookContribution).max(4).parse(await call("runtime-callback.before-agent-start", { callbackId }));
+          return contributions.flatMap(({ system }) => system ? [system] : []);
+        },
+        async tool({ name, ...args }) {
+          const grant = tools?.find(tool => tool.name === name);
+          if (!grant) throw new ProviderError("forbidden", "Tool is outside the Provider Run binding");
+          return call("tool-delegation.invoke", { reference: grant.reference, ...args });
+        },
+      };
+    },
     async question(callbackId: string, value: ProviderQuestion, signal: AbortSignal, report: (name: string, error: unknown) => void) {
       if (signal.aborted) return cancelled;
       const requestId = randomUUID();

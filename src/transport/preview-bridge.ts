@@ -1,17 +1,29 @@
 import { z } from "zod";
+import { createHttpTransfers } from "@chrona-org/sdk/transport";
 import { PreviewAccessError, ProviderError } from "../shell/operations";
-import { previewPathArgs } from "./files";
+import { describePreviewPath, previewPathArgs, streamPreviewFile } from "./files";
+import type { DirectoryBrowser } from "./directories";
 
 export const previewRequest = previewPathArgs.extend({
   action: z.enum(["stat", "list", "content"]), revision: z.string().min(1).max(160).optional(), range: z.string().max(80).optional(),
 });
 export type PreviewRequest = z.infer<typeof previewRequest>;
+const authenticatedRequest = previewRequest.extend({ token: z.string().regex(/^[0-9a-f]{64}$/) });
+
+export async function readPreview(browser: DirectoryBrowser, input: PreviewRequest, signal: AbortSignal) {
+  if (input.action === "content") {
+    if (!input.revision) throw new ProviderError("invalid", "File revision is required");
+    return streamPreviewFile(browser, input, input.revision, signal, input.range);
+  }
+  const entry = await describePreviewPath(browser, input);
+  return Response.json(input.action === "list" && entry.kind === "directory" ? await browser.list(entry.path, false, true) : entry);
+}
 
 export function createPreviewBridge() {
+  const transfers = createHttpTransfers();
   const pending = new Map<string, { expires: number; read: (signal: AbortSignal) => Promise<Response> }>();
   let server: ReturnType<typeof Bun.serve> | undefined;
-  return {
-    offer(read: (signal: AbortSignal) => Promise<Response>) {
+  function offer(read: (signal: AbortSignal) => Promise<Response>) {
       const now = Date.now();
       for (const [id, item] of pending) if (item.expires <= now) pending.delete(id);
       if (pending.size >= 64) throw new ProviderError("capacity", "Too many pending file previews");
@@ -25,8 +37,22 @@ export function createPreviewBridge() {
       const ref = crypto.randomUUID();
       pending.set(ref, { expires: now + 15_000, read });
       return { port: server.port, ref };
+  }
+  return {
+    offer,
+    async inspect(version: number, args: unknown, read: (input: PreviewRequest, signal: AbortSignal) => Promise<Response>) {
+      if (version === 1) {
+        const input = previewRequest.parse(args);
+        return offer(signal => read(input, signal));
+      }
+      const { token, ...input } = authenticatedRequest.parse(args);
+      const { port } = transfers.offer("GET", async request => {
+        try { return await read(input, request.signal); }
+        catch (error) { return previewFailure(error); }
+      }, token);
+      return { port };
     },
-    stop() { pending.clear(); void server?.stop(true); server = undefined; },
+    stop() { pending.clear(); void server?.stop(true); server = undefined; transfers.close(); },
   };
 }
 

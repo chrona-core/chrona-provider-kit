@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { THINKING_LEVELS, ProviderRunInput } from "@chrona/contracts/steward";
 import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
-import { modernPi, readPiResources, resourceVersionError, type PiResources } from "./pi-resources";
+import { modernPi, readPiResources, resourceVersionError, supportsLivePiTools, type PiResources } from "./pi-resources";
 import { launchPiProcess, type PiProcess, type PiProcessInput } from "./pi-process";
 
 export type PiProviderOptions = {
@@ -164,27 +164,14 @@ export async function listPiModels(options: PiProviderOptions): Promise<string[]
   });
 }
 
-function contentAreas(input: ProviderRunInput) {
-  return (input.content ?? []).map(area => {
-    if (!/^[a-z][a-z0-9-]{1,40}$/.test(area.name) || !isAbsolute(area.dir) || realpathSync(area.dir) !== area.dir) throw new Error("Unsafe content directory");
-    return area;
-  });
-}
-/** Content areas appear at <cwd>/content/<name> as host links; writability follows the service user's OS permissions. */
-export function prepareContent(input: ProviderRunInput) {
-  const root = join(resolve(input.cwd), "content"), areas = contentAreas(input);
-  mkdirSync(root, { recursive: true });
-  for (const entry of readdirSync(root, { withFileTypes: true })) if (entry.isSymbolicLink()) unlinkSync(join(root, entry.name));
-  for (const area of areas) if (!existsSync(join(root, area.name))) symlinkSync(area.dir, join(root, area.name), process.platform === "win32" ? "junction" : "dir");
-}
 function additionalExtensions(config: PiLaunchConfig, input: ProviderRunInput, browser: string | null) {
   const extensions = new Set([config.extension]);
   if (config.web) extensions.add(config.web);
   if (browser && config.browserExtension) extensions.add(config.browserExtension);
   for (const extension of config.resources.extensions) extensions.add(extension);
   const hasDeferredTools = modernPi(config.version) && input.tools?.some(tool => !tool.direct);
-  if (modernPi(config.version) && (input.searchTools || hasDeferredTools)) extensions.add("builtin:tool-search");
-  if (hasDeferredTools) extensions.add("builtin:codemode");
+  if (supportsLivePiTools(config.version) || modernPi(config.version) && (input.searchTools || hasDeferredTools)) extensions.add("builtin:tool-search");
+  if (supportsLivePiTools(config.version) || hasDeferredTools) extensions.add("builtin:codemode");
   return extensions;
 }
 /** `browser`: the executable this run's browser tool uses (v2-12), or null for no browser tool. */
@@ -205,7 +192,9 @@ export function piArguments(config: PiLaunchConfig, input: ProviderRunInput, pro
     for (const extension of additionalExtensions(config, input, browser)) args.push("-e", extension);
     for (const skill of config.resources.skills) args.push("--skill", skill);
   }
-  if (!restricted && modernPi(config.version) && input.tools?.some(tool => !tool.direct)) {
+  if (!restricted && supportsLivePiTools(config.version)) {
+    prompt = "";
+  } else if (!restricted && modernPi(config.version) && input.tools?.some(tool => !tool.direct)) {
     args.push("--tools", "+tool_search,+codemode");
     const catalog = formatDeferredToolPrompt(input.tools, "codemode");
     if (catalog) prompt += `\n\n${catalog}`;

@@ -92,10 +92,9 @@ export function codexRpc(process: Process, notify: (method: string, params: unkn
       serverRequests.get(id)?.abort();
       serverRequests.delete(id);
     },
-    async initialize() {
-      await request("initialize", handleRequest
-        ? { clientInfo: { name: "chrona", title: "Chrona", version: "1" }, capabilities: { experimentalApi: true } }
-        : { clientInfo: { name: "chrona_remote", title: "Chrona Remote", version: "1" } });
+    async initialize(experimentalApi = Boolean(handleRequest)) {
+      await request("initialize", { clientInfo: { name: "chrona", title: "Chrona", version: "1" },
+        ...(experimentalApi ? { capabilities: { experimentalApi: true } } : {}) });
       send({ method: "initialized" });
     },
     async stop() {
