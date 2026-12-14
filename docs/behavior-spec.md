@@ -48,6 +48,9 @@
 | PKIT-027 | 远端 Pi 会话已建立且连接主机有授权工具 / hook | 处理工具结果、读取实时及持久历史 | 工具结果对应原会话和调用，实时文本与已完成日志按会话关联，续接不重复旧历史 | 重复已投递结果不得重复完成；同上下文并发会话不可用；异常或掉线未确认效果保持原身份 | `Integration` `../chrona-module-remote/daemon.test.ts`（`[PKIT-027]`，发行 daemon 运行真实 `createPiDriver` 与模拟 Pi 进程，验证 hook 参考、工具结果重投及身份、实时与持久记录、续接、上下文竞争及掉线恢复） | `tested` |
 | PKIT-028 | daemon 的 Pi 驱动已提供当前健康与目录策略 | 查询远端健康 | 返回驱动可用状态、协议能力、工作区及明确的 restricted/unrestricted 目录策略，保留可选启动 hook 声明 | 驱动不可用时健康反映不可用原因；健康查询无需启动会话或读取模型目录 | `Integration` `../chrona-module-pi/registration.bun.test.ts` — `remote Pi health maps availability and directory policy to its supported capabilities` | `tested` |
 | PKIT-029 | 在独立目录安装 npm 包 | 导入 Provider Kit、契约和进程工具 | 能解析内置实现 | 拒绝哈希不符的构建输入 | `package.bun.test.ts` | `tested` |
+| PKIT-030 | 已启动的 Pi operation 已加载原生命令 | 本地或经 daemon 读取目录 | 只返回当前操作的 `skill`、`extension`、`prompt` 名称及可选说明，原生命令名保留 `skill:` 等前缀。回复最多 64 KiB | 目录未就绪时为空，终止或未知操作不可读；检查不启动 Pi、不发送 RPC、不返回资源路径或正文 | `Integration` `src/drivers/pi/adapter/pi-lifecycle.bun.test.ts`、`../chrona-module-remote/daemon.test.ts`（`[CHAT-080]`） | `tested` |
+| PKIT-032 | Pi 已加载提示模板 | 按名称预览当前文件 | 仅支持用户和项目提示目录直属文件，保留占位符，限制 16000 字节 | 拒绝重名、链接、外部路径、超限和失效操作 | Integration src/drivers/pi/adapter/pi-lifecycle.bun.test.ts CHAT-088 | tested |
+| PKIT-031 | 已选择策略允许的项目根目录 | 读取 workspace v1 或以固定请求键新建 detached 工作树 | 列表和差异有 64 KiB 回复上限；只为用户核对的 HEAD 创建新目录，不更改原分支 | 禁止目录逃逸、外部 diff、交互和 hooks；并发和重放保留原工作树及用户文件 | `Integration` `src/transport/workspace.bun.test.ts`（`[CHAT-086]` / `[CHAT-087]`） | `tested` |
 
 ## 3. 模块级不变量与状态转换
 

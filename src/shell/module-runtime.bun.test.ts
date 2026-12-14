@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 import { createModelCache, mountProviderRuntime } from "./module-runtime";
 import { ProviderError } from "./operations";
+import { requireChatWorktreeCaller } from "../transport/workspace";
 
 test("[PKIT-007] model pages share concurrent lookups, bind cursors to their revision and retry failed queries", async () => {
   const first = { models: ["model-a"], defaultModel: "model-a", nextCursor: "next:1" };
@@ -34,7 +35,7 @@ test("[PKIT-001] mounted provider resumes work and validates caller and output f
   const lifecycle: string[] = [];
   const handled: string[] = [];
   let activated!: () => Promise<unknown>;
-  let onTool!: (event: { id: string; args: unknown; caller?: { kind: string }; call?: { id: string } }) => Promise<unknown>;
+  let onTool!: (event: { id: string; args: unknown; caller?: { kind: string; module?: string }; call?: { id: string } }) => Promise<unknown>;
   let disconnected!: () => void;
   mountProviderRuntime({
     component: "fixture-provider",
@@ -48,14 +49,19 @@ test("[PKIT-001] mounted provider resumes work and validates caller and output f
     endpoints: {
       health: { visibility: "kernel", description: "Read health", input: z.object({}), output: z.object({ available: z.boolean() }) },
       settings: { visibility: "owner", description: "Read settings", input: z.object({}), output: z.object({ version: z.literal(1) }) },
+      worktree: { visibility: "modules", input: z.object({}), output: z.object({ path: z.string() }) },
     },
     app: {
       async activate() { lifecycle.push("activate"); },
       resume() { lifecycle.push("resume"); },
       async refresh() { lifecycle.push("refresh"); },
       async stop() { lifecycle.push("stop"); },
-      async handle(name, raw) {
+      async handle(name, raw, caller) {
         handled.push(name);
+        if (name === "worktree") {
+          requireChatWorktreeCaller(caller);
+          return { path: "/fixture" };
+        }
         const { mode } = z.object({ mode: z.enum(["valid", "bad-output", "uncertain"]) }).parse(raw);
         if (mode === "uncertain") throw new ProviderError("unknown", "Unable to confirm outcome");
         if (mode === "bad-output") return {};
@@ -80,6 +86,10 @@ test("[PKIT-001] mounted provider resumes work and validates caller and output f
     for (const caller of [owner, { kind: "module" }]) {
       expect(await onTool({ id: "settings", caller, call, args })).toEqual({ result: { version: 1 } });
     }
+    for (const caller of [kernel, owner, { kind: "system", module: "chat" }, { kind: "module", module: "author" }]) {
+      await expect(onTool({ id: "worktree", caller, call, args })).rejects.toMatchObject({ code: "forbidden" });
+    }
+    expect(await onTool({ id: "worktree", caller: { kind: "module", module: "chat" }, call, args })).toEqual({ result: { path: "/fixture" } });
     await expect(onTool({ id: "health", caller: kernel, args: null })).rejects.toMatchObject({ code: "invalid" });
     await expect(onTool({ id: "settings", caller: owner, call, args: { mode: "bad-output" } })).rejects.toMatchObject({ code: "invalid" });
     await expect(onTool({ id: "health", caller: kernel, args: { mode: "uncertain" } })).rejects.toMatchObject({ code: "unknown" });

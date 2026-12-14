@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPiProvider, createPiSessions } from "./pi-provider";
+import { previewTemplate } from './pi-template';
 import { launchPiProcess } from "./pi-process";
 import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 import { buildProcessHelper } from "../../../../internal/process/packages/process/scripts/build-helper";
@@ -67,7 +68,7 @@ function run(){
   },80);
   return;
  }
- if(['queued','clear-error','clear-hang'].includes(mode))return;
+ if(['queued','clear-error','clear-hang','commands'].includes(mode))return;
  if(mode.startsWith('ui-')){emit({type:'extension_ui_request',id:'fixture-ui',method:mode.slice(3),title:'Fixture only'});return;}
  setTimeout(()=>{
   streaming=false;emit({type:'agent_end',messages:[],willRetry:mode==='recovery-gap'||mode==='retry-gap'});
@@ -91,6 +92,16 @@ process.stdin.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\\n
  }
  if(c.type==='get_commands'){
   if(mode==='metadata-hang')continue;
+  if(mode==='commands'){
+   reply(c,{commands:[
+    {name:'skill:review',source:'skill',sourceInfo:{path:'/private/SKILL.md'},description:'Review changes'},
+    {name:'checks',source:'extension',path:'/private/checks.ts',description:'Uses synthetic-run-token'},
+    {name:'fix-tests',source:'prompt',template:'Do not display this template'},
+    {name:'settings',source:'builtin'},
+    {name:'/private/file',source:'extension'},
+    ...Array.from({length:200},(_,index)=>({name:'example-'+index,source:'prompt',description:'測'.repeat(500)}))
+   ]});continue;
+  }
   const commands=mode==='unexpected-command'?[{name:'foreign',source:'extension',path:'/not-approved.ts'}]:mode==='trusted-command'?[{name:'websearch',source:'extension',sourceInfo:{path:${JSON.stringify(web)}}}]:mode==='trusted-command-legacy'?[{name:'websearch',source:'extension',path:${JSON.stringify(web)}}]:[];
   reply(c,{commands});
  }
@@ -423,6 +434,53 @@ test("cancel interrupts a stuck metadata handshake and rejects waiting injection
   await handle.abort(); expect(await injection).toBe(true);
   expect((await handle.done).outcome).toBe("failed");
   expect((await f.commands()).some(c => c.type === "prompt")).toBe(false);
+});
+test('[CHAT-088] [PKIT-032] preview reads only a unique bounded registered template under the selected profile or project', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pi-template-')));
+  try {
+    const profile = join(root, 'profile');
+    const project = join(root, 'project');
+    const prompt = (path: string) => ({ source: 'prompt', name: 'weekly', sourceInfo: { path } });
+    for (const dir of [join(profile, 'prompts'), join(project, '.pi', 'prompts')]) {
+      await mkdir(dir, { recursive: true });
+      const path = join(dir, 'weekly.md');
+      const read = (list: unknown[] = [prompt(path)]) => previewTemplate(list, profile, project, 'weekly');
+      await writeFile(path, '---\ndescription: Test\n---\nReview $1');
+      expect(await read()).toBe('Review $1');
+      expect(await read([prompt(path), prompt(path)])).toBeNull();
+      expect(await read([{ ...prompt(path), source: 'extension' }])).toBeNull();
+      await writeFile(path, 'x'.repeat(16001));
+      expect(await read()).toBeNull();
+      await rm(path);
+      const outside = join(root, 'weekly.md');
+      await writeFile(outside, 'outside');
+      await symlink(outside, path);
+      expect(await read()).toBeNull();
+      expect(await read([prompt(outside)])).toBeNull();
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("[CHAT-080] Pi exposes a bounded command directory from the active Run without new RPCs", async () => {
+  const f = await fixture("commands"), run = f.provider.start(f.input);
+  try {
+    expect(run.commands()).toBeNull();
+    await until(async () => (await f.commands()).some(command => command.type === "prompt"));
+    const data = run.commands()!;
+    expect(data.commands.slice(0, 3)).toEqual([
+      { name: "skill:review", source: "skill", description: "Review changes" },
+      { name: "checks", source: "extension", description: "Uses [redacted]" },
+      { name: "fix-tests", source: "prompt" },
+    ]);
+    expect(data.commands.slice(3).every(command => command.name.startsWith("example-"))).toBe(true);
+    expect(data.commands.length).toBeGreaterThan(3);
+    expect(data.commands.length).toBeLessThan(203);
+    expect(Buffer.byteLength(JSON.stringify({ query: "commands", version: 1, data }))).toBeLessThanOrEqual(65_536);
+    expect(run.commands()).toEqual(data);
+    expect((await f.commands()).map(command => command.type)).toEqual(["get_state", "get_commands", "prompt"]);
+  } finally { await run.abort(); }
+  await run.done;
+  expect(run.commands()).toBeNull();
 });
 test("uses the selected user profile without overriding resource approval", async () => {
   const f = await fixture();

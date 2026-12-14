@@ -42,7 +42,7 @@ type SdkModule = {
     id: string;
     args: unknown;
     call?: { id?: string };
-    caller?: { kind?: string };
+    caller?: { kind?: string; module?: string };
   }) => Promise<{ result: unknown }>): void;
   onDisconnect(handler: () => void): void;
 };
@@ -52,7 +52,7 @@ export interface ProviderApplication<TEndpoints extends Record<string, ProviderT
   resume(): void;
   refresh(): Promise<void>;
   stop(): Promise<void>;
-  handle(name: keyof TEndpoints & string, raw: unknown): Promise<unknown>;
+  handle(name: keyof TEndpoints & string, raw: unknown, caller?: { kind?: string; module?: string }): Promise<unknown>;
 }
 
 export function mountProviderRuntime<TEndpoints extends Record<string, ProviderTool>>({
@@ -66,7 +66,6 @@ export function mountProviderRuntime<TEndpoints extends Record<string, ProviderT
   refreshIntervalMs?: number;
 }) {
   const { chrona, ModelError, onActivated, onTool, onDisconnect } = sdk;
-  const ownerTools = new Set<string>(Object.entries(endpoints).filter(([, tool]) => tool.visibility === "owner").map(([name]) => name));
   let pageReady = false, pagePending: Promise<void> | undefined;
   function registerPage() {
     if (!page || pageReady || !chrona.dependencies.web) return;
@@ -86,11 +85,14 @@ export function mountProviderRuntime<TEndpoints extends Record<string, ProviderT
   onTool(async event => {
     if (!Object.hasOwn(endpoints, event.id)) throw new ModelError("not_found", `${component} tool not found`);
     const name = event.id as keyof TEndpoints & string;
-    const isOwnerTool = ownerTools.has(name);
-    if (isOwnerTool ? !event.call?.id || !event.caller || !["owner", "module"].includes(event.caller.kind ?? "") : event.caller?.kind !== "kernel") {
+    const { visibility } = endpoints[name];
+    const kind = event.caller?.kind;
+    const admitted = visibility === "owner" ? event.call?.id && (kind === "owner" || kind === "module")
+      : visibility === "modules" ? event.call?.id && kind === "module" : kind === "kernel";
+    if (!admitted) {
       throw new ModelError("forbidden", `${component} request is not admitted`);
     }
-    try { return { result: endpoints[name].output.parse(await app.handle(name, event.args)) }; }
+    try { return { result: endpoints[name].output.parse(await app.handle(name, event.args, event.caller)) }; }
     catch (error) {
       if (error instanceof ProviderError) throw new ModelError(error.code, error.message);
       if (error instanceof z.ZodError) throw new ModelError("invalid", `Invalid ${component} arguments or response`);

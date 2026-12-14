@@ -1,9 +1,31 @@
 import { providerModelsV1 } from "../../internal/contracts/src/steward/index";
 import { z } from "zod";
+import { commandDirectory, providerCommandsV1 } from "../shell/commands";
+import { redact } from "../shell/redaction";
 import { digestOf, ProviderError } from "../shell/operations";
 import { fileReadArgs, fileReadResult } from "./files";
 import type { PreviewRequest } from "./preview-bridge";
+import { boundWorkspace, workspaceArgs, workspaceResponseBytes, workspaceResult, worktreeArgs, worktreeResult, type WorkspaceArgs, type WorktreeArgs } from "./workspace";
 import { directoryArgs, directoryListing, eventFrame, remoteEnvironment, remoteHealth, remoteStatus, restrictedConversation, restrictedRun, type RemoteDriver, type restrictedLaunch, type remoteRun, type toolResultInput } from "./remote-protocol";
+
+async function workspaceJson(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new ProviderError("unknown", "Remote workspace response is empty");
+  const buffer = Buffer.alloc(workspaceResponseBytes);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(buffer.subarray(0, size).toString());
+      if (size + value.byteLength > buffer.length) {
+        await reader.cancel();
+        throw new ProviderError("capacity", "Remote workspace response exceeds 64 KiB");
+      }
+      buffer.set(value, size);
+      size += value.byteLength;
+    }
+  } finally { reader.releaseLock(); }
+}
 
 export function createRemoteClient(endpoint: string, token: string, transport = fetch, driver: RemoteDriver = "pi") {
   const base = `${endpoint}${driver === "pi" ? "" : `/${driver}`}/v1`;
@@ -13,6 +35,7 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
     const response = await transport(`${base}/${path}`, {
       method: payload === undefined ? "GET" : "POST", redirect: "error", signal,
       headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(path === "health" ? { "Chrona-Run-Commands": "1", "Chrona-Template": "1", "Chrona-Workspace": "1" } : {}),
         ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1" } : {}) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
@@ -29,6 +52,20 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
   }
   return {
     async health() { return remoteHealth.parse(await (await request("health")).json()); },
+    async workspace(input: WorkspaceArgs) {
+      const reply = await request("workspace", workspaceArgs.parse(input), { timeoutMs: 35_000 });
+      const data = workspaceResult.parse(await workspaceJson(reply));
+      if (("entries" in data) !== (input.action === "list")) throw new ProviderError("invalid", "Remote workspace response does not match the inspection");
+      if ("head" in data && data.head.includes(token)) throw new ProviderError("forbidden", "Inspection contains a transport credential");
+      return boundWorkspace(data, [token]);
+    },
+    async worktree(input: WorktreeArgs) {
+      const reply = await request("worktree", worktreeArgs.parse(input), { timeoutMs: 90_000 });
+      const result = worktreeResult.parse(await workspaceJson(reply));
+      if (result.base !== input.base.toLowerCase() || result.path === input.path) throw new ProviderError("conflict", "Remote worktree result does not match the request");
+      if (result.path.includes(token) || result.base.includes(token)) throw new ProviderError("forbidden", "Worktree result contains a transport credential");
+      return result;
+    },
     async environment() { return remoteEnvironment.parse(await (await request("environment")).json()); },
     async directories(args: z.input<typeof directoryArgs> = {}) {
       const { path, includeHidden } = directoryArgs.parse(args);
@@ -80,6 +117,15 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       });
     },
     async status(id: string) { return remoteStatus.parse(await (await request(`operations/${id}/status`)).json()); },
+    async template(id: string, name: string) {
+      const result = z.strictObject({ text: z.string().min(1).max(16000) }).parse(await workspaceJson(await request(`operations/${id}/template`, { name })));
+      if (redact(result.text, [token], result.text.length + 16) !== result.text) throw new ProviderError('forbidden', 'Template unavailable');
+      return result;
+    },
+    async commands(id: string) {
+      const data = providerCommandsV1.parse(await (await request(`operations/${id}/commands`)).json());
+      return commandDirectory(data.commands, text => redact(text, [token]));
+    },
     async abort(id: string, restricted = false) {
       const action = restricted ? "abort-restricted" : "abort";
       return z.object({ requested: z.literal(true) }).parse(await (await request(`operations/${id}/${action}`, {})).json());

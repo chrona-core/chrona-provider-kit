@@ -1,4 +1,6 @@
+import { previewTemplate } from './pi-template';
 import { createOutput } from "../../../shell/output";
+import { commandDirectory, type ProviderCommandsV1 } from "../../../shell/commands";
 import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { providerText } from "../../../../internal/domain/src/steward/provider";
@@ -115,6 +117,8 @@ class PiRun {
   private nativeInFlight = 0;
   private startup: Promise<void> = Promise.resolve();
   private resourcesReady: Promise<void> = Promise.resolve();
+  private templateProfile?: string;
+  private commandDirectory?: ProviderCommandsV1;
   private cancellation: Result | null = null;
   private abortRequest?: Promise<RecordValue | undefined>;
   private closing: Result | null = null;
@@ -515,11 +519,22 @@ class PiRun {
     }
     const session = this.session!;
     const resources = session.resources ??= await this.send("get_commands");
+    this.templateProfile = config.agentDir;
+    this.commandDirectory = commandDirectory(resources.commands, text => this.redact(text));
     const report = this.events?.resources(config.version, resources.commands,
       new Set([config.extension, config.web, ...config.resources.extensions].filter(Boolean)).size);
     if (!session.stats) await report;
     else void report;
     await this.events?.initialize(() => session.stats ? Promise.resolve(session.stats) : this.inspectStats());
+  }
+  commands(): ProviderCommandsV1 | null {
+    if (this.inactive() || this.session?.owner !== this) return null;
+    return this.commandDirectory ?? { commands: [] };
+  }
+  async template(name: string) {
+    if (!this.templateProfile || !this.commands()?.commands.some(item => item.name === name && item.source === 'prompt')) return null;
+    const text = await previewTemplate(this.session?.resources?.commands, this.templateProfile, this.input.cwd, name);
+    return text && this.commands() && providerText(stripVTControlCharacters(text), this.secrets, text.length + 16) === text ? text : null;
   }
   private async submitPrompt(fields: RecordValue) {
     const accepted = await this.send("prompt", fields);
@@ -784,7 +799,7 @@ export function createPiSessions() {
   };
 }
 
-export function createPiProvider(options: PiProviderOptions, sessions?: Sessions): ProviderAdapter {
+export function createPiProvider(options: PiProviderOptions, sessions?: Sessions) {
   return {
     name: "pi",
     transcript: readPiTranscript,
@@ -797,7 +812,11 @@ export function createPiProvider(options: PiProviderOptions, sessions?: Sessions
     start(input) {
       const run = new PiRun(piRunInput(input, options), options.idleTimeoutMs, options.nativeTimeoutMs, sessions);
       run.start(piLaunchConfig(options));
-      return { contextUsage: () => run.contextUsage(), native: request => run.native(request), done: run.done, inject: (message, images) => run.inject(message, images), abort: () => run.abort() };
+      return {
+        commands: () => run.commands(), template: (name: string) => run.template(name), contextUsage: () => run.contextUsage(), done: run.done,
+        native: request => run.native(request),
+        inject: (message: string, images?: ProviderRunInput["images"]) => run.inject(message, images), abort: () => run.abort(),
+      };
     },
-  };
+  } satisfies ProviderAdapter;
 }

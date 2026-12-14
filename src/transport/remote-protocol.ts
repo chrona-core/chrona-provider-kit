@@ -34,6 +34,9 @@ export const restrictedStart = z.strictObject({ digest: sha256, run: restrictedR
 const directoryPolicy = z.strictObject({ mode: z.enum(["unrestricted", "restricted"]), allowedRoots: z.array(z.string()) });
 export const remoteHealth = runtimeHealthSchema.extend({
   beforeAgentStart: z.literal(true).optional(),
+  templateVersion: z.literal(1).optional(),
+  commandsVersion: z.literal(1).optional(),
+  workspaceVersion: z.literal(1).optional(),
   hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1),
   drivers: z.array(z.strictObject({ driver: z.string(), label: z.string(), available: z.boolean(),
     capabilities: z.strictObject({ conversation: z.boolean(), completion: z.boolean(), native: z.boolean(), images: z.boolean(), interactions: z.boolean(), resume: z.boolean(), liveTranscript: z.literal(true).optional() }),

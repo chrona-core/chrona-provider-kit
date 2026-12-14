@@ -5,9 +5,11 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
+import { createWorktreeTool, inspectWorkspace, workspaceArgs, worktreeArgs } from "./workspace";
 import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
+import { commandDirectory } from "../shell/commands";
 import { redact, redactTranscript } from "../shell/redaction";
 import { clipSubagentProjection } from "../../internal/contracts/src/steward/index";
 import { directoryArgs, driverLabels, injectInput, operationId, remoteHealth, remoteStart, restrictedStart, sequence, toolResultInput, type RemoteDriver } from "./remote-protocol";
@@ -26,6 +28,10 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
   if (!token || /\s/.test(token)) throw new Error("A nonempty Bearer token without whitespace is required");
   const authorization = hash(`Bearer ${token}`);
   const operations = createOperations(journal);
+  const workspace = driverId === "pi" && Bun.which("git") ? directories : undefined;
+  const worktree = createWorktreeTool(`${journal}.worktrees`, result => {
+    if (result.path.includes(token) || result.base.includes(token)) throw new ProviderError("forbidden", "Worktree result contains a transport credential");
+  });
   const binding = randomUUID();
   const sessions = new Map<string, { pending: Promise<AgentSession>; launched: boolean; stopping: boolean }>();
   const waiters = new Map<string, Set<() => void>>();
@@ -214,7 +220,21 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
           drivers.push({ ...drivers[0], driver: "codex", label: driverLabels.codex, available: other.available,
             workspaceRoot: other.workspaceRoot });
         }
-        return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }) }, secrets)));
+        // Older clients validate health strictly and omit the opt-in header.
+        const commands = driverId === "pi" && driver.commandsVersion === 1 && request.headers.get("Chrona-Run-Commands") === "1";
+        const workspaceV1 = workspace && request.headers.get("Chrona-Workspace") === "1";
+        return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }),
+          ...(commands && { commandsVersion: 1 }),
+          ...(commands && request.headers.get('Chrona-Template') === '1' && { templateVersion: 1 }), ...(workspaceV1 && { workspaceVersion: 1 }) }, secrets)));
+      }
+      if (route === "POST /v1/workspace" && workspace) {
+        const data = await inspectWorkspace(workspace, workspaceArgs.parse(await body(request)), secrets);
+        if ("head" in data && data.head.includes(token)) throw new ProviderError("forbidden", "Inspection contains a transport credential");
+        return Response.json(data, { headers: { "cache-control": "no-store" } });
+      }
+      if (route === "POST /v1/worktree" && workspace) {
+        const result = await worktree(workspace, worktreeArgs.parse(await body(request)));
+        return Response.json(result, { headers: { "cache-control": "no-store" } });
       }
       if (route === "GET /v1/environment" && directories) return Response.json(redactTranscript({ hostname: hostname(), platform: platform(), homeDir: directories.homeDir, defaultCwd: directories.defaultCwd, directoryPolicy: directories.policy }, secrets));
       if (route === "GET /v1/directories" && directories) {
@@ -245,10 +265,29 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
       if (route === "POST /v1/operations/start") return await start(request);
       if (route === "GET /v1/restricted-projects") return Response.json(await restrictedCapability());
       if (route === "POST /v1/operations/start-restricted") return await start(request, true);
-      const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|abort-restricted|inject|tool-result|release|restricted-conversation)$/.exec(url.pathname);
+      const match = /^\/v1\/operations\/([^/]+)\/(status|events|abort|abort-restricted|inject|tool-result|release|restricted-conversation|commands|template)$/.exec(url.pathname);
       if (!match) throw new ProviderError("not_found", "Endpoint not found");
       const id = operationId.parse(match[1]), action = match[2];
       if (request.method === "GET" && action === "status") return Response.json(await observe(id));
+      if (request.method === 'POST' && action === 'template' && driverId === 'pi' && driver.commandsVersion === 1) {
+        const { name } = z.strictObject({ name: z.string().min(1).max(128) }).parse(await body(request));
+        const entry = sessions.get(id);
+        if (!entry?.launched || entry.stopping) throw new ProviderError('not_found', 'Template unavailable');
+        const session = await entry.pending;
+        const text = await session.template?.(name);
+        if (!text || entry.stopping || sessions.get(id) !== entry || operations.status(id).outcome || redact(text, secrets, text.length + 16) !== text)
+          throw new ProviderError('not_found', 'Template unavailable');
+        return Response.json({ text }, { headers: { 'cache-control': 'no-store' } });
+      }
+      if (request.method === "GET" && action === "commands" && driverId === "pi" && driver.commandsVersion === 1) {
+        z.strictObject({}).parse(Object.fromEntries(url.searchParams));
+        const entry = sessions.get(id);
+        if (!entry?.launched || entry.stopping) throw new ProviderError("not_found", "Pi command directory is unavailable");
+        const session = await entry.pending;
+        const data = !entry.stopping && sessions.get(id) === entry && !operations.status(id).outcome ? session.commands?.() : null;
+        if (!data) throw new ProviderError("not_found", "Pi command directory is unavailable");
+        return Response.json(commandDirectory(data.commands, text => redact(text, secrets)), { headers: { "cache-control": "no-store" } });
+      }
       if (request.method === "GET" && action === "restricted-conversation") {
         activeParent(id);
         const capability = await restrictedCapability();

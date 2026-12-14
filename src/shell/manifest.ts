@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { moduleManifestSchema } from "../../internal/contracts/src/steward/index";
 
-export type ProviderTool = { input: z.ZodObject; output: z.ZodType; readOnly?: true; visibility?: "kernel" | "owner"; description?: string; agentTool?: false };
+export type ProviderTool = { input: z.ZodObject; output: z.ZodType; readOnly?: true; visibility?: "kernel" | "owner" | "modules"; description?: string; agentTool?: false; agentCallable?: false; idempotent?: true };
 type Manifest = z.input<typeof moduleManifestSchema>;
 type Shape = Record<string, unknown>;
 
@@ -40,7 +40,8 @@ export function providerManifest(base: Omit<Manifest, "tools"> & { tools?: Manif
       const { additionalProperties: _additional, ...parameters } = parameter(z.toJSONSchema(schema.input, { io: "input" }));
       return { name, description: schema.description ?? name, visibility: [schema.visibility ?? "kernel"], parameters,
         output: outputSchema(z.toJSONSchema(schema.output)), ...(schema.readOnly ? { readOnly: true } : {}),
-        ...(schema.agentTool === false ? { agentTool: false } : {}) };
+        ...(schema.agentTool === false ? { agentTool: false } : {}), ...(schema.agentCallable === false ? { agentCallable: false } : {}),
+        ...(schema.idempotent ? { idempotent: true } : {}) };
     })],
   });
 }

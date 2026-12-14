@@ -10,8 +10,9 @@ import { launchConfigurationSchema, type LaunchConfiguration } from "./configura
 import { runtimeCompletionSchema } from "../../../internal/contracts/src/steward/index";
 import { completionInput } from "./configuration-schema";
 import { completionHandle, type CompletionResult, type PrepareCompletion } from "./completions";
+import type { ProviderCommandsV1 } from "../../shell/commands";
 
-type Handle = ReturnType<ProviderAdapter["start"]>;
+type Handle = ReturnType<ProviderAdapter["start"]> & { commands?(): ProviderCommandsV1 | null; template?(name: string): Promise<string | null> };
 type Outcome = Awaited<Handle["done"]>;
 type Row = { completion?: CompletionResult; digest: string; hostGeneration?: string; configuration?: LaunchConfiguration; outcome?: Outcome; failure?: boolean; handle?: Handle; receipt?: Promise<void> };
 const legacySchema = z.object({ digest: z.string().regex(/^[a-f0-9]{64}$/), configuration: launchConfigurationSchema.optional(), result: runtimeCompletionSchema.optional() }).strict();
@@ -175,6 +176,18 @@ export function createPiOperations(data: string, prepare: PrepareRun, settled?: 
     }
     return controlLive(name, row, args);
   }
+  function commands(operationId: string) {
+    const row = rows.get(digestOf(operationId));
+    const data = row && !row.outcome && !row.failure ? row.handle?.commands?.() : null;
+    if (!data) throw new PiError("unavailable", "Pi command directory is unavailable");
+    return data;
+  }
+  async function template(operationId: string, name: string) {
+    const row = rows.get(digestOf(operationId));
+    const text = row && !row.outcome && !row.failure ? await row.handle?.template?.(name) : null;
+    if (!text || !row || row.outcome || row.failure) throw new PiError('unavailable', 'Pi template unavailable');
+    return { text };
+  }
   async function contextUsage(operationId: string) {
     const row = await owned(operationId);
     if (row.outcome || row.failure || !row.handle?.contextUsage) throw new PiError("unavailable", "Pi live context is unavailable");
@@ -190,5 +203,5 @@ export function createPiOperations(data: string, prepare: PrepareRun, settled?: 
     const active = [...rows.values()].filter(row => row.handle && !row.outcome);
     await Promise.all(active.map(async row => { try { await row.handle!.abort(); } finally { await row.handle!.done; await row.receipt; } }));
   }
-  return { start, complete, control, contextUsage, stop };
+  return { start, complete, control, commands, template, contextUsage, stop };
 }

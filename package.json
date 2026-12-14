@@ -1,6 +1,6 @@
 {
   "name": "@chrona-org/provider-kit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "repository": { "type": "git", "url": "git+https://github.com/chrona-core/chrona-provider-kit.git" },
   "type": "module",
   "exports": {
@@ -30,6 +30,7 @@
     "./shell/registration": "./src/shell/registration.ts",
     "./transport/directories": "./src/transport/directories.ts",
     "./transport/files": "./src/transport/files.ts",
+    "./transport/workspace": "./src/transport/workspace.ts",
     "./transport/local": "./src/transport/local.ts",
     "./transport/preview-bridge": "./src/transport/preview-bridge.ts",
     "./transport/remote-client": "./src/transport/remote-client.ts",

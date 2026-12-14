@@ -52,6 +52,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
   const config = piLaunchConfig(options);
   const contexts = new Set<string>();
   return {
+    commandsVersion: 1,
     async health() {
       return { ...await provider.health(), name: "Pi", supportsRunModel: true, complete: false,
         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
@@ -199,7 +200,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
           contexts.delete(run.contextKey);
           for (const reply of pending.values()) reply.reject(new Error("Pi operation ended"));
         });
-        return { cwd, done, inject: message => handle.inject(message), abort: () => handle.abort(),
+        return { cwd, done, commands: handle.commands, template: handle.template, inject: message => handle.inject(message), abort: () => handle.abort(),
           async toolResult(callId: string, result: ToolResult) {
             const digest = digestOf(result), replay = delivered.get(callId);
             if (replay === digest) return;

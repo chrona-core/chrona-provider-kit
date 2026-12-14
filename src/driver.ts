@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ProviderAdapter } from "../internal/contracts/src/steward/index";
+import type { ProviderCommandsV1 } from "./shell/commands";
 import type { remoteRun, remoteEvent, remoteOutcome, remoteHealth, toolResultInput } from "./transport/remote-protocol";
 
 export type RemoteRun = z.infer<typeof remoteRun>;
@@ -14,12 +15,15 @@ export interface AgentSession {
   /** The canonical directory actually used, including the implicit context directory. */
   cwd?: string;
   done: Promise<RemoteOutcome>;
+  template?(name: string): Promise<string | null>;
+  commands?(): ProviderCommandsV1 | null;
   inject(message: string): Promise<void>;
   abort(): Promise<void>;
   toolResult(callId: string, result: ToolResult): Promise<void>;
 }
 
 export interface ProviderDriver {
+  commandsVersion?: 1;
   health(): Promise<RemoteHealth>;
   listModels(cursor?: string): Promise<Json>;
   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
