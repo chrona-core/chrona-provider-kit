@@ -544,7 +544,10 @@ class PiRun {
   }
   private async prompt(config: PiLaunchConfig, warm = false) {
     this.resourcesReady = (async () => {
-      if (this.toolChannel && this.sessions) await this.bindTools(this.input.runId, !warm || this.liveTools(config) ? config : undefined);
+      if (this.toolChannel && this.sessions) {
+        // A new Pi process acknowledges only after session_start handlers run.
+        await this.bindTools(this.input.runId, !warm || this.liveTools(config) ? config : undefined, warm ? 1000 : 30_000);
+      }
       await this.loadResources(config);
     })();
     try {
@@ -638,14 +641,14 @@ class PiRun {
       if (!this.inactive()) this.stop("failed", error instanceof Error ? error.message : "Pi tool channel closed");
     });
   }
-  private async bindTools(binding: string | null, config?: PiLaunchConfig) {
+  private async bindTools(binding: string | null, config?: PiLaunchConfig, ackTimeoutMs = 1000) {
     const channel = this.toolChannel!;
     this.boundTools = binding;
     const ack = this.toolBinding = Promise.withResolvers<void>();
     try {
       await bounded(channel.ready, 5000);
       channel.send({ binding, ...(config ? this.toolBindingData(config) : {}) });
-      await bounded(ack.promise, 1000);
+      await bounded(ack.promise, ackTimeoutMs);
     } finally { this.toolBinding = undefined; }
   }
   private receiveTool(raw: unknown) {

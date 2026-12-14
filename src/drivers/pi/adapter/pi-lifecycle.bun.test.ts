@@ -30,7 +30,11 @@ let binding, previousBinding, tools;
 if(mode==='bound-tools'&&process.env.CHRONA_TOOL_CHANNEL){
  const {connectLoopbackChannel}=await import(transport);
  tools=connectLoopbackChannel({endpoint:process.env.CHRONA_TOOL_CHANNEL,token:process.env.CHRONA_TOOL_CHANNEL_TOKEN,onMessage(message){
-  if('binding' in message){binding=message.binding;tools.send({bound:binding});}
+  if('binding' in message){
+   // The initial acknowledgement waits for Pi's session_start handlers.
+   if(binding===undefined)Bun.sleepSync(1200);
+   binding=message.binding;tools.send({bound:binding});
+  }
   if(message.output){
    if(message.id==='stale')mark('stale-authorized');else mark('tool-'+message.output);
   }
