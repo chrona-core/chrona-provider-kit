@@ -315,7 +315,8 @@ test("provider manifest preserves endpoint routing fields and read-only declarat
   const manifest = providerManifest({ name: "test-provider", entry: "index.ts", tests: ["test.ts"], uses: ["agent.register"], effects: [] }, {
     health: { input: z.object({ providerId: z.string() }).strict(), output: z.object({ available: z.boolean() }), readOnly: true },
   });
-  expect(manifest.tools[0]).toMatchObject({ readOnly: true, visibility: ["kernel"], parameters: { properties: { providerId: { type: "string" } } } });
+  expect(manifest).toMatchObject({ manifestVersion: 1, provides: { provider: "1.0.0" }, requires: { "kernel.agent": "^1.0.0" } });
+  expect(manifest.tools[0]).toMatchObject({ contract: "provider", readOnly: true, visibility: ["kernel"], parameters: { properties: { providerId: { type: "string" } } } });
 });
 
 test("[KERNEL-192] restricted HTTP launch fences version, daemon and parent cwd before dispatch", async () => {

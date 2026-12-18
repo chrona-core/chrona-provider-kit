@@ -33,12 +33,13 @@ function outputSchema(raw: unknown): unknown {
   return output;
 }
 
-export function providerManifest(base: Omit<Manifest, "tools"> & { tools?: Manifest["tools"] }, endpoints: Record<string, ProviderTool>) {
+export function providerManifest(base: Omit<Manifest, "tools" | "manifestVersion" | "version"> & { version?: string } & { tools?: Manifest["tools"] }, endpoints: Record<string, ProviderTool>) {
   return moduleManifestSchema.parse({
+    manifestVersion: 1, version: "0.1.0", provides: { provider: "1.0.0" }, requires: { "kernel.agent": "^1.0.0" },
     ...base,
     tools: [...(base.tools ?? []), ...Object.entries(endpoints).map(([name, schema]) => {
       const { additionalProperties: _additional, ...parameters } = parameter(z.toJSONSchema(schema.input, { io: "input" }));
-      return { name, description: schema.description ?? name, visibility: [schema.visibility ?? "kernel"], parameters,
+      return { name, ...(schema.visibility === "owner" ? {} : { contract: "provider" }), description: schema.description ?? name, visibility: [schema.visibility ?? "kernel"], parameters,
         output: outputSchema(z.toJSONSchema(schema.output)), ...(schema.readOnly ? { readOnly: true } : {}),
         ...(schema.agentTool === false ? { agentTool: false } : {}), ...(schema.agentCallable === false ? { agentCallable: false } : {}),
         ...(schema.idempotent ? { idempotent: true } : {}) };
