@@ -30,6 +30,15 @@ const emit = x => process.stdout.write(JSON.stringify(x)+'\\r\\n');
 const reply=(c,data={})=>emit({id:c.id,type:'response',command:c.type,success:true,data});
 function run() {
  streaming=true; cycle++; emit({type:'agent_start'});
+ if(mode==='arguments') {
+  const update=(type,contentIndex,data)=>emit({type:'message_update',assistantMessageEvent:{type,contentIndex,...data}});
+  update('toolcall_start',0,{id:'one',toolName:'bash'});
+  update('toolcall_start',1,{partial:{content:[{}, {id:'two',name:'read'}]}});
+  update('toolcall_delta',0,{delta:'{"command":"echo abcd'});
+  update('toolcall_delta',1,{delta:'{"path":"sample.ts'});
+  setTimeout(()=>update('toolcall_delta',0,{delta:'ab'+'x'.repeat(146442)}),150);
+  setTimeout(()=>update('toolcall_end',1,{toolCall:{id:'two',name:'read'}}),180);
+ }
  if(mode==='stream'){
   const delta=(text,type='text_delta',contentIndex=1)=>emit({type:'message_update',assistantMessageEvent:{type,contentIndex,delta:text}});
   delta('先核对','thinking_delta',0);
@@ -42,7 +51,7 @@ function run() {
   if(queue) setTimeout(()=>{queue--; run();},45);
   else emit({type:'agent_settled'});
   if(mode==='stream') emit({type:'message_end',message:{role:'assistant'}});
- },mode==='stream'?400:100);
+ },mode==='arguments'?650:mode==='stream'?400:100);
 }
 let buffer='';
 process.stdin.setEncoding('utf8');
@@ -151,6 +160,25 @@ test("Pi transcript exposes growing assistant text before completion without spl
     expect(await read()).toEqual(await read("previous-run"));
     expect(await read()).toMatchObject([{ kind: "text", text: "previous reply" }]);
   } finally { await handle.done; }
+});
+
+test('[PI-018] previews interleaved argument fragments before execution with bounded redaction', async () => {
+  const f = await fixture('arguments');
+  const { runId, sessionDir } = f.input;
+  const handle = f.provider.start({ ...f.input, token: 'abcdab' });
+  const read = () => f.provider.transcript!({ sessionDir, limit: 3, runId });
+  try {
+    await until(async () => (await read()).length === 2);
+    const initial = await read();
+    expect(initial).toMatchObject([{ callId:'one', toolPhase:'generating', partial:true }, {callId:'two', args:'{"path":"sample.ts"}'}]);
+    expect(JSON.stringify(initial)).not.toContain('abcd');
+    await until(async () => (await read()).some(item => item.kind === 'tool' && item.toolPhase === 'ready'));
+    const later = await read();
+    expect(later[0]?.kind === 'tool' && later[0].argumentChars).toBeGreaterThan(146442);
+    expect(JSON.stringify(later).length).toBeLessThan(2048);
+    expect(await f.provider.transcript!({ sessionDir, limit: 1, runId: 'another' })).toEqual([]);
+  } finally { await handle.done; }
+  expect(await read()).toEqual([]);
 });
 
 describe("Pi RPC provider", () => {

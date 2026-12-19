@@ -130,9 +130,17 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
     } else if (cwd && directories) cwd = await directories.resolve(cwd);
     const approved = { ...run, cwd };
     if (operations.claim(id, digest)) {
+      const argumentsLive = request.headers.get('Chrona-Tool-Arguments') === '1';
       const liveTools = request.headers.get("Chrona-Live-Tools") === "1";
       const entry = { launched: false, stopping: false, pending: Promise.resolve().then(() =>
         driver.startSession(approved, event => {
+          if (!argumentsLive) {
+            if (event.kind === 'live_tool' && event.draft) return;
+            if (event.kind === 'transcript_item' && event.item.kind === 'tool' && event.item.toolPhase) {
+              const { toolPhase, ...item } = event.item;
+              event = { ...event, item };
+            }
+          }
           if (liveTools || event.kind !== "live_tool") record(id, event);
         }, launchId => {
           if (restriction) {

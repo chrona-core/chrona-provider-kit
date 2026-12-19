@@ -42,6 +42,26 @@ function discard(session: Session) {
 }
 const object = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 const liveReplies = new Map<string, { owner: object; item: ProviderTranscriptItem }>();
+type Tool = Extract<ProviderTranscriptItem, { kind: 'tool' }>;
+const liveTools = new Map<string, { owner: object; calls: Map<number, { item: Tool; prefix: string }> }>();
+export function readPiLiveTools(input: { sessionDir: string; runId?: string }) {
+  const live = liveTools.get(input.sessionDir);
+  return live ? [...live.calls.values()].flatMap(({ item }) => item.id === input.runId ? [item] : []) : [];
+}
+
+// Never publish incomplete JSON. Expose only a command name or a bounded file path.
+function preview(tool: string, prefix: string, secrets: string[]) {
+  const field = tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
+  if (!field) return '{}';
+  const match = /^\s*\{\s*"(command|path)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
+  if (!match || match[1] !== field) return '{}';
+  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0] : match[2];
+  if (!value || secrets.some(secret => secret && value.includes(secret))) return '{}';
+  for (const secret of secrets) {
+    for (let n = Math.min(value.length, secret.length - 1); n > 0; n--) if (value.endsWith(secret.slice(0, n))) return '{}';
+  }
+  return JSON.stringify({ [field]: providerText(value, secrets, 256) });
+}
 
 export function readPiLiveReply(input: { sessionDir: string; runId?: string }) {
   const reply = liveReplies.get(input.sessionDir);
@@ -50,13 +70,23 @@ export function readPiLiveReply(input: { sessionDir: string; runId?: string }) {
 
 export async function readPiTranscript(input: { sessionDir: string; limit: number; runId?: string }) {
   const history = await piTranscript(input);
-  const item = readPiLiveReply(input);
-  if (!item) return history;
-  let bytes = Buffer.byteLength(JSON.stringify(history)) + Buffer.byteLength(JSON.stringify(item)) + 1;
-  while (history.length && (history.length >= input.limit || bytes > PI_TRANSCRIPT_MAX_BYTES)) {
-    bytes -= Buffer.byteLength(JSON.stringify(history.shift())) + 1;
+  const reply = readPiLiveReply(input);
+  const calls = readPiLiveTools(input);
+  if (!reply && !calls.length) return history;
+  const pending = new Map(calls.map(item => [item.callId, item]));
+  const items = history.map(item => {
+    if (item.kind !== 'tool' && item.kind !== 'result') return item;
+    const call = pending.get(item.callId);
+    pending.delete(item.callId);
+    return call && item.kind === 'tool' && !item.toolPhase ? { ...item, toolPhase: call.toolPhase } : item;
+  });
+  if (reply) items.push(reply);
+  items.push(...pending.values());
+  let bytes = Buffer.byteLength(JSON.stringify(items));
+  while (items.length && (items.length > input.limit || bytes > PI_TRANSCRIPT_MAX_BYTES)) {
+    bytes -= Buffer.byteLength(JSON.stringify(items.shift())) + 1;
   }
-  return [...history, item];
+  return items;
 }
 
 const imagesFor = (images: ProviderRunInput["images"]) => images?.map(image => ({ type: "image", data: image.base64, mimeType: image.mime }));
@@ -163,6 +193,7 @@ class PiRun {
   private finalize() {
     if (this.settled) return;
     this.settled = true;
+    this.clearLiveTools();
     clearTimeout(this.subagentTimer);
     this.clearLiveReply();
     clearTimeout(this.timer); clearTimeout(this.poll); clearTimeout(this.killTimer); clearTimeout(this.idle);
@@ -183,6 +214,7 @@ class PiRun {
     this.settled = true;
     clearTimeout(this.subagentTimer);
     this.clearLiveReply();
+    this.clearLiveTools();
     void this.toolChannel?.close();
     clearTimeout(this.timer); clearTimeout(this.poll); clearTimeout(this.killTimer); clearTimeout(this.idle);
     this.events?.interrupt();
@@ -388,6 +420,36 @@ class PiRun {
     this.liveAt = "";
     this.liveBlock = undefined;
   }
+  private readonly calls = new Map<number, { item: Tool; prefix: string }>();
+  private clearLiveTools() {
+    this.calls.clear();
+    if (liveTools.get(this.input.sessionDir)?.owner === this) liveTools.delete(this.input.sessionDir);
+  }
+  private updateLiveTool(update: RecordValue) {
+    const index = update.contentIndex;
+    if (this.inactive() || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return;
+    const content = object(update.partial).content;
+    const block = object(Array.isArray(content) ? content[index] : update.toolCall);
+    if (update.type === 'toolcall_start') {
+      const callId = update.id ?? block.id, tool = update.toolName ?? block.name;
+      if (typeof callId !== 'string' || !callId || callId.length > 200 || typeof tool !== 'string' || !/^[\w:.-]{1,100}$/.test(tool)) return;
+      if (this.calls.size >= 32) this.calls.delete(this.calls.keys().next().value!);
+      this.calls.set(index, { prefix: '', item: { kind: 'tool', id: this.input.runId, at: new Date().toISOString(),
+        callId, tool, args: '{}', partial: true, argumentChars: 0, toolPhase: 'generating' } });
+      liveTools.set(this.input.sessionDir, { owner: this, calls: this.calls });
+      this.events?.progress('thinking', tool);
+      return;
+    }
+    const call = this.calls.get(index);
+    if (!call || call.item.toolPhase !== 'generating') return;
+    if (update.type === 'toolcall_end') call.item = { ...call.item, toolPhase: 'ready' };
+    if (update.type !== 'toolcall_delta' || typeof update.delta !== 'string') return;
+    const delta = update.delta;
+    const prefix = call.prefix + delta.slice(0, 512 - call.prefix.length);
+    const args = prefix === call.prefix ? call.item.args : preview(call.item.tool, prefix, this.secrets);
+    call.prefix = prefix;
+    call.item = { ...call.item, args, argumentChars: (call.item.argumentChars ?? 0) + delta.length };
+  }
   private updateLiveReply(event: RecordValue) {
     const update = object(event.assistantMessageEvent);
     const thinking = update.type === "thinking_delta";
@@ -458,9 +520,21 @@ class PiRun {
       case "agent_start": this.clearLiveReply(); this.streaming = true; this.sessionSettled = false; this.modelError = null; this.epoch++; break;
       case "auto_retry_end": this.retryEnd(event); break;
       case "compaction_start": case "summarization_retry_scheduled": this.sessionSettled = false; this.epoch++; break;
-      case "message_start": if (object(event.message).role === "assistant") this.clearLiveReply(); break;
-      case "message_update": this.updateLiveReply(event); break;
-      case "auto_retry_start": this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
+      case "message_start": if (object(event.message).role === "assistant") { this.clearLiveReply(); this.clearLiveTools(); } break;
+      case "message_update": {
+        const update = object(event.assistantMessageEvent);
+        if (String(update.type).startsWith('toolcall_')) this.updateLiveTool(update);
+        else this.updateLiveReply(event);
+        break;
+      }
+      case "tool_execution_start": case "tool_execution_end": {
+        for (const [index, call] of this.calls) if (call.item.callId === event.toolCallId) {
+          if (event.type === 'tool_execution_end') this.calls.delete(index);
+          else call.item = { ...call.item, toolPhase: 'executing' };
+        }
+        break;
+      }
+      case "auto_retry_start": this.clearLiveTools(); this.clearLiveReply(); this.retrying = true; this.sessionSettled = false; this.epoch++; break;
       case "message_end": if (object(event.message).role === "assistant") this.clearLiveReply(); this.messageEnd(event.message); break;
       case "agent_end": this.agentEnd(event); break;
       case "agent_settled": this.agentSettled(event); break;

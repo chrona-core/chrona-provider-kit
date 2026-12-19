@@ -36,7 +36,7 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       method: payload === undefined ? "GET" : "POST", redirect: "error", signal,
       headers: { Authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
         ...(path === "health" ? { "Chrona-Run-Commands": "1", "Chrona-Template": "1", "Chrona-Workspace": "1" } : {}),
-        ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1" } : {}) },
+        ...(path === "operations/start" || path === "operations/start-restricted" ? { "Chrona-Live-Tools": "1", "Chrona-Tool-Arguments": "1" } : {}) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
     if (response.ok) return response;

@@ -2,7 +2,7 @@ import { agentHookContribution } from "../../../internal/contracts/src/steward/i
 import { randomUUID } from "node:crypto";
 import { hostname, platform } from "node:os";
 import { createPiSessions } from "./adapter/index";
-import { createPiProvider, readPiLiveReply, type PiProviderOptions } from "./adapter/pi-provider";
+import { createPiProvider, readPiLiveReply, readPiLiveTools, type PiProviderOptions } from "./adapter/pi-provider";
 import { piTranscriptPage } from "./adapter/pi-transcript";
 import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
 import type { SubagentProjection } from "../../../internal/contracts/src/steward/index";
@@ -123,6 +123,29 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const sessionFile = () => sessionId === null ? Promise.resolve(null) : findPiSessionFile({ sessionDir, sessionId, cwd });
         let file = await sessionFile();
         let cursor = file ? await scanCompleteTranscript(sessionDir, file, seen) : undefined;
+        const previews = new Map<string, { at: number; chars: number; phase: string }>();
+        let previewTimer: ReturnType<typeof setTimeout> | undefined;
+        function mirrorArguments() {
+          const pending = new Set(previews.keys());
+          for (const { tool, at, args, argumentChars = 0, toolPhase, callId } of readPiLiveTools({ sessionDir, runId: run.operationId })) {
+            if (!callId || !toolPhase || toolPhase === 'interrupted') continue;
+            pending.delete(callId);
+            const prior = previews.get(callId), now = Date.now();
+            if (prior?.phase === toolPhase) {
+              if (argumentChars === prior.chars) continue;
+              if (prior.chars && now - prior.at < 150) {
+                previewTimer ??= setTimeout(() => { previewTimer = undefined; mirrorArguments(); }, 150);
+                continue;
+              }
+            }
+            emit({ kind: 'live_tool', callId, draft: { tool, at, args, argumentChars, toolPhase } });
+            previews.set(callId, { at: now, chars: argumentChars, phase: toolPhase });
+          }
+          for (const callId of pending) {
+            previews.delete(callId);
+            emit({ kind: 'live_tool', callId });
+          }
+        }
         let partial = "";
         let thinking: true | undefined;
         const progress = createPiToolProgress();
@@ -186,6 +209,8 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
             async progress() {}, async usage() {}, async resources() {},
             async question() { return { decision: "cancel" }; },
             async raw(event) {
+              if (event.type === 'message_update' || event.type === 'message_end' || event.type === 'tool_execution_start' || event.type === 'tool_execution_end' || event.type === 'auto_retry_start') mirrorArguments();
+              if (event.type === 'message_update' && String((event.assistantMessageEvent as { type?: string })?.type).startsWith('toolcall_')) return;
               const callId = progress.receive(event);
               if (callId && event.type !== "tool_execution_end") {
                 if (event.type === "tool_execution_start") await mirror();
@@ -220,6 +245,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
           await mirror();
           return outcome;
         }).finally(() => {
+          clearTimeout(previewTimer);
           contexts.delete(run.contextKey);
           for (const reply of pending.values()) reply.reject(new Error("Pi operation ended"));
         });

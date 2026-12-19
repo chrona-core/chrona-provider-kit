@@ -226,6 +226,15 @@ test("Pi measures serialized UTF-8 bytes including escapes and fits complete ite
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 
+test('[PI-018] aborted argument generation retains identity without exposing incomplete arguments', async () => {
+  const sessionDir = await mkdtemp(join(tmpdir(), 'chrona-pi-interrupted-'));
+  try {
+    const message = { role: 'assistant', stopReason: 'aborted', content: [{ type: 'toolCall', id: 'a', name: 'bash', arguments: { command: 'x'.repeat(146442) } }] };
+    await writeFile(join(sessionDir, 'fixture.jsonl'), JSON.stringify({ type: 'message', message }) + '\n');
+    expect(await piTranscript({ sessionDir, limit: 1 })).toMatchObject([{ kind: 'tool', callId: 'a', toolPhase: 'interrupted', args: '{}' }]);
+  } finally { await rm(sessionDir, { recursive: true, force: true }); }
+});
+
 test.each(["user", "assistant"])("Pi legacy tail skips a partial UTF-8 %s record beyond 1 MiB and preserves the complete recent answer", async role => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-recent-source-");
   try {

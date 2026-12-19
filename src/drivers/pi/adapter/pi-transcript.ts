@@ -41,7 +41,7 @@ async function filesIn(sessionDir: string, followFile?: string) {
 }
 
 type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
-type Entry = { type?: string; timestamp?: string; message?: { role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
+type Entry = { type?: string; timestamp?: string; message?: { stopReason?: string; role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
 type Redact = ReturnType<typeof transcriptRedactor>;
 
 // Pi persists plugin-private arguments and child details. Only project fields the transcript uses.
@@ -72,7 +72,9 @@ function items(entry: Entry, messageId: string, redact: Redact): ProviderTranscr
   }
   if (message.role === "assistant") return blocks.flatMap<ProviderTranscriptItem>(block => {
     if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text, messageId }];
-    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name, args: JSON.stringify(block.arguments ?? {}), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
+    if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name,
+      ...(message.stopReason === 'aborted' || message.stopReason === 'error'
+        ? { toolPhase: 'interrupted' as const, args: '{}' } : { args: JSON.stringify(block.arguments ?? {}) }), messageId, ...(typeof block.id === "string" && block.id ? { callId: block.id } : {}) }];
     return [];
   });
   if (message.role !== "toolResult") return [];
