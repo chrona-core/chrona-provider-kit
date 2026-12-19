@@ -32,16 +32,16 @@ export async function piModelCatalog(options: PiProviderOptions, cursor?: string
   return piModelCatalogPage(await readPiModelCatalog(options), cursor);
 }
 
-export async function readPiModelCatalog(options: PiProviderOptions): Promise<ModelCatalog> {
-  const config = piLaunchConfig(options);
+export async function readPiModelCatalog(options: PiProviderOptions, cwd?: string): Promise<ModelCatalog> {
+  const config = piLaunchConfig({ ...options, command: options.catalogCommand ?? options.command });
   const error = await inspectPiLaunch(config, true);
   if (error) throw new Error(error);
   const child = (options.launch ?? launchPiProcess)({ file: config.command,
     args: ["--mode", "rpc", "--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates",
-      // Read Pi's local catalog without waiting for a Pi 1.8 startup network refresh.
-      ...(config.version === "1.8.0" ? ["--offline"] : []),
+      // Modern Pi can refresh its catalog over the network on startup.
+      ...(/^1\.(?:[89]|[1-9]\d+)\./.test(config.version) ? ["--offline", "--no-mcp", "--no-context-files", "--no-themes"] : []),
       ...config.resources.extensions.flatMap(extension => ["-e", extension])],
-    cwd: existsSync(config.agentDir) ? config.agentDir : homedir(), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
+    cwd: cwd ?? (existsSync(config.agentDir) ? config.agentDir : homedir()), env: piEnvironment(config), timeoutMs: 8000, helperPath: options.processHelper });
   let bytes = 0;
   child.stdout.on("data", (chunk: Buffer) => {
     bytes += chunk.byteLength;

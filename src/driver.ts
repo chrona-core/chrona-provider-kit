@@ -25,7 +25,8 @@ export interface AgentSession {
 export interface ProviderDriver {
   commandsVersion?: 1;
   health(): Promise<RemoteHealth>;
-  listModels(cursor?: string): Promise<Json>;
+  listModels(cursor?: string, cwd?: string): Promise<Json>;
+  piDiagnostics?(): Promise<Json>;
   recoverStop?(operationId: string): Promise<RemoteOutcome | null>;
   stopIdle?(operationId: string, launchOperationId: string): Promise<void>;
   closeIdle?(): Promise<void>;

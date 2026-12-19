@@ -30,6 +30,23 @@ async function fixture() {
   return { root, outside, browser, base, git, journal, async [Symbol.asyncDispose]() { await rm(area, { recursive: true, force: true }); } };
 }
 
+test("[CHAT-086] [PKIT-031] workspace Git ignores respect tracked files, nested rules and negation", async () => {
+  await using f = await fixture();
+  const { root, browser } = f;
+  await writeFile(join(root, ".gitignore"), "*.txt\nbuild/\n");
+  await mkdir(join(root, "build"));
+  await mkdir(join(root, "src"));
+  await writeFile(join(root, "src", ".gitignore"), "!keep.txt\n");
+  for (const name of ["keep.txt", "ignore me.txt"]) await writeFile(join(root, "src", name), "");
+  const ignored = async (relative: string) => {
+    const result = await inspectWorkspace(browser, { path: dirname(root), action: "list", relative });
+    if (!("entries" in result)) throw Error("expected listing");
+    return result.entries.filter(item => item.ignored).map(item => item.name);
+  };
+  expect(await ignored("project")).toEqual(["build"]);
+  expect(await ignored("project/src")).toEqual(["ignore me.txt"]);
+});
+
 test("[CHAT-086] [PKIT-031] workspace lists project entries and bounds read-only Git review", async () => {
   await using f = await fixture();
   const { root, outside, git, browser, base } = f;

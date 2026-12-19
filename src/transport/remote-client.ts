@@ -90,7 +90,17 @@ export function createRemoteClient(endpoint: string, token: string, transport = 
       for (const [name, value] of Object.entries(fileReadArgs.parse(args))) if (value !== undefined) query.set(name, String(value));
       return fileReadResult.parse(await (await request(`file?${query}`)).json());
     },
-    async models(cursor?: string) { return providerModelsV1.parse(await (await request(cursor ? `models?cursor=${encodeURIComponent(cursor)}` : "models")).json()); },
+    async piDiagnostics() {
+      return z.strictObject({ version: z.string().max(40).nullable(), pin: z.string().max(40), restricted: z.boolean(),
+        runtime: z.boolean(), desktop: z.boolean(), ssh: z.boolean(), missing: z.array(z.string().regex(/^[a-z0-9.-]{1,32}$/)).max(20) })
+        .parse(await (await request("pi-diagnostics", undefined, { timeoutMs: 8000 })).json());
+    },
+    async models(cursor?: string, cwd?: string) {
+      const query = new URLSearchParams();
+      if (cursor) query.set("cursor", cursor);
+      if (cwd) query.set("cwd", cwd);
+      return providerModelsV1.parse(await (await request(query.size ? "models?" + query : "models", undefined, { timeoutMs: 12_000 })).json());
+    },
     async start(run: z.infer<typeof remoteRun>) {
       return z.object({ operationId: z.literal(run.operationId) }).strict().parse(await (await request("operations/start", { run, digest: digestOf(run) })).json());
     },

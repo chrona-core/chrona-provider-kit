@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { digestOf, ProviderError } from "../shell/operations";
 import { redact } from "../shell/redaction";
@@ -16,7 +16,7 @@ export const workspaceArgs = z.discriminatedUnion("action", [
 ]);
 export const worktreeArgs = z.strictObject({ providerId: z.string().min(1).max(64), path: absolutePath, base: commit, requestKey: z.string().min(1).max(200) });
 export const worktreeResult = z.strictObject({ path: absolutePath, base: commit });
-const entry = z.strictObject({ name: pathString, kind: z.enum(["directory", "file"]) });
+const entry = z.strictObject({ name: pathString, kind: z.enum(["directory", "file"]), ignored: z.boolean().optional() });
 const listing = z.strictObject({ entries: z.array(entry), truncated: z.boolean() });
 const review = z.strictObject({ head: commit, changes: z.string(), patch: z.string(), truncated: z.boolean() });
 const limit = 65_536;
@@ -110,11 +110,11 @@ const environment = {
 const gitSettings = ["core.hooksPath=/dev/null", "core.fsmonitor=false", "core.untrackedCache=false", "core.attributesFile=/dev/null",
   "core.pager=", "core.excludesFile=/dev/null", "core.symlinks=true", "core.quotePath=true", "maintenance.auto=false", "gc.auto=0", "worktree.useRelativePaths=false"];
 
-async function git(cwd: string, args: string[], timeout = 10_000) {
+async function git(cwd: string, args: string[], timeout = 10_000, paths?: string[]) {
   const command = Bun.which("git");
   if (!command) throw new ProviderError("not_found", "Git is unavailable on this node");
   const child = Bun.spawn([command, "--no-pager", "--no-replace-objects", ...gitSettings.flatMap(setting => ["-c", setting]), ...args], {
-    cwd, env: environment, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout, killSignal: "SIGKILL",
+    cwd, env: environment, stdin: paths ? new Blob([paths.join("\0"), "\0"]) : "ignore", stdout: "pipe", stderr: "ignore", timeout, killSignal: "SIGKILL",
   });
   const buffer = Buffer.alloc(limit);
   let size = 0, truncated = false;
@@ -124,7 +124,7 @@ async function git(cwd: string, args: string[], timeout = 10_000) {
     if (chunk.byteLength > available) { truncated = true; child.kill("SIGKILL"); break; }
   }
   const code = await child.exited;
-  if (!truncated && code !== 0) throw new ProviderError("conflict", "Git could not confirm the workspace operation");
+  if (!truncated && code !== 0 && !(paths && code === 1)) throw new ProviderError("conflict", "Git could not confirm the workspace operation");
   return { text: buffer.subarray(0, size).toString(), truncated };
 }
 
@@ -142,7 +142,7 @@ async function checkGitStore(path: string) {
   }
 }
 
-async function repository(browser: DirectoryBrowser, path: string) {
+async function repository(browser: DirectoryBrowser, path: string, ignoreOnly = false) {
   await canonicalDirectory(browser, path);
   const dotGit = join(path, ".git");
   const info = await metadata(dotGit);
@@ -159,8 +159,11 @@ async function repository(browser: DirectoryBrowser, path: string) {
   } else if (await metadata(join(admin, "commondir"))) {
     throw new ProviderError("forbidden", "Unexpected Git common directory link");
   }
-  for (const name of ["objects", "refs", "reftable"]) await checkGitStore(join(common, name));
-  if (admin !== common) await checkGitStore(join(admin, "refs"));
+  // check-ignore reads the index and ignore rules, not object contents or refs.
+  if (!ignoreOnly) {
+    for (const name of ["objects", "refs", "reftable"]) await checkGitStore(join(common, name));
+    if (admin !== common) await checkGitStore(join(admin, "refs"));
+  }
   for (const name of ["info", "info/attributes", "info/exclude", "packed-refs", "shallow", "worktrees"]) await metadata(join(common, name));
   for (const name of ["HEAD", "index", "info", "info/sparse-checkout"]) await metadata(join(admin, name));
   if (await metadata(join(common, "objects", "info", "alternates"))) throw new ProviderError("forbidden", "External Git object stores are unavailable");
@@ -174,13 +177,34 @@ async function repository(browser: DirectoryBrowser, path: string) {
       throw new ProviderError("forbidden", "Git configuration uses unsupported includes, filters or working tree overrides");
     }
   }
-  const run = (args: string[], timeout?: number) => git(path, [`--git-dir=${admin}`, `--work-tree=${path}`, ...args], timeout);
+  const run = (args: string[], timeout?: number, paths?: string[]) => git(path, [`--git-dir=${admin}`, `--work-tree=${path}`, ...args], timeout, paths);
   return { admin, common, run };
 }
 
 async function headOf(repo: Awaited<ReturnType<typeof repository>>) {
   const { text } = await repo.run(["rev-parse", "--verify", "HEAD^{commit}"]);
   return commit.parse(text.trim());
+}
+
+async function markIgnored(browser: DirectoryBrowser, root: string, directory: string, entries: Listing["entries"]) {
+  if (!entries.length || !Bun.which("git")) return;
+  try {
+    // A workspace may contain several independent repositories. Stay inside its binding.
+    let repoRoot = directory;
+    while (!await metadata(join(repoRoot, ".git"))) {
+      if (repoRoot === root) return;
+      repoRoot = dirname(repoRoot);
+    }
+    const repo = await repository(browser, repoRoot, true);
+    const prefix = relative(repoRoot, directory).split(sep).join('/');
+    const paths = entries.map(row => prefix ? prefix + '/' + row.name : row.name);
+    const result = await repo.run(["check-ignore", "--stdin", "-z"], 2000, paths);
+    const ignored = new Set(result.text.split("\0").slice(0, -1));
+    entries.forEach((row, index) => { if (ignored.has(paths[index]!)) row.ignored = true; });
+  } catch (error) {
+    if (!(error instanceof ProviderError)) throw error;
+    console.warn(JSON.stringify({ component: "workspace", event: "ignore_rules_unavailable", code: error.code }));
+  }
 }
 
 export async function inspectWorkspace(browser: DirectoryBrowser, input: WorkspaceArgs, secrets: readonly string[] = []) {
@@ -190,7 +214,8 @@ export async function inspectWorkspace(browser: DirectoryBrowser, input: Workspa
     if (isAbsolute(subdir) || subdir.split(/[\\/]/).some(part => part === ".." || part.toLowerCase() === ".git")) {
       throw new ProviderError("forbidden", "Workspace relative directory escapes its project root");
     }
-    const directory = await opendir(await canonicalDirectory(browser, join(root, subdir))).catch(ioError);
+    const current = await canonicalDirectory(browser, join(root, subdir));
+    const directory = await opendir(current).catch(ioError);
     const result: Listing = { entries: [], truncated: false };
     let size = bytes(envelope(result));
     try {
@@ -202,6 +227,7 @@ export async function inspectWorkspace(browser: DirectoryBrowser, input: Workspa
         result.entries.push(row);
       }
     } catch (error) { ioError(error); }
+    await markIgnored(browser, root, current, result.entries);
     result.entries.sort((a, b) => a.name.localeCompare(b.name));
     return boundWorkspace(result, secrets);
   }

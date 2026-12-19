@@ -6,7 +6,7 @@ import { isAbsolute, relative, sep } from "node:path";
 import { hostname, platform } from "node:os";
 import type { DirectoryBrowser } from "./directories";
 import { createWorktreeTool, inspectWorkspace, workspaceArgs, worktreeArgs } from "./workspace";
-import { describePreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
+import { describePreviewPath, openPreviewPath, fileReadArgs, previewPathArgs, readBoundedFile, streamPreviewFile } from "./files";
 import type { AgentDriver, AgentSession, RemoteEvent } from "../driver";
 import { createOperations, digestOf, ProviderError } from "../shell/operations";
 import { commandDirectory } from "../shell/commands";
@@ -261,7 +261,20 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
         }));
         return Response.json(file.encoding === "utf8" ? redactTranscript(file, secrets) : file, { headers: { "cache-control": "no-store" } });
       }
-      if (route === "GET /v1/models") return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined)), secrets));
+      if (route === "GET /v1/pi-diagnostics" && driver.piDiagnostics) return Response.json(redactTranscript(await driver.piDiagnostics(), secrets));
+      if (route === "GET /v1/models") {
+        const path = url.searchParams.get("cwd");
+        if (path !== null && (!directories || driverId !== "pi")) throw new ProviderError("invalid", "No project catalog");
+        const cwd = path === null ? undefined : await directories!.resolve(path);
+        if (cwd && directories) {
+          // Apply directory policy before Pi evaluates project trust.
+          const file = await openPreviewPath(directories, { path: ".pi/settings.json", baseDir: cwd }).catch(error => {
+            if (!(error instanceof ProviderError && error.code === "not_found")) throw error;
+          });
+          if (file) await file.handle.close();
+        }
+        return Response.json(redactTranscript(await driver.listModels(z.string().max(500).optional().parse(url.searchParams.get("cursor") ?? undefined), cwd), secrets));
+      }
       if (route === "POST /v1/operations/start") return await start(request);
       if (route === "GET /v1/restricted-projects") return Response.json(await restrictedCapability());
       if (route === "POST /v1/operations/start-restricted") return await start(request, true);

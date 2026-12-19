@@ -14,7 +14,7 @@ import { createPiCompletion } from "./pi-completion";
 import { launchPiProcess, type PiProcess } from "./pi-process";
 import { supportsLivePiTools } from "./pi-resources";
 import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
-import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
+import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, piRevision, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
 export type { PiProviderOptions } from "./pi-launch";
 
 type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
@@ -575,7 +575,7 @@ class PiRun {
       const browser = config.browserExtension && !restricted ? config.options.browsers?.ensure() ?? null : null;
       const args = piArguments(config, { ...this.input, sessionId: "session" }, this.input.systemPrompt, browser);
       const liveTools = this.liveTools(config);
-      const key = JSON.stringify([config.command, config.version, config.agentDir, config.options.configurationRevision,
+      const key = JSON.stringify([piRevision(config, this.input.cwd), config.command, config.version, config.agentDir, config.options.configurationRevision,
         config.options.executionMode, browser, resolve(this.input.cwd), resolve(this.input.sessionDir), args, this.input.resources,
         ...(liveTools ? [] : [Boolean(this.input.beforeAgentStart), this.toolDefinitions()])]);
       if (this.input.tools?.length && !this.input.callTool) throw new Error("Pi Run tool callback is missing");
@@ -680,7 +680,7 @@ class PiRun {
     void call.then(() => this.toolCalls.delete(call));
   }
   start(config: PiLaunchConfig) {
-    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => key.endsWith("API_KEY") && value ? [value] : [])];
+    this.secrets = [this.input.token, ...Object.entries(piEnvironment(config)).flatMap(([key, value]) => (/API_KEY$|_PROXY$/i.test(key)) && value ? [value] : [])];
     const events = this.input.events;
     if (events?.output) this.output = createOutput(events.output.bind(events), error =>
       console.error(JSON.stringify({ component: "pi", event: "output_delivery_failed", error: this.redact(String(error)) })), () => this.secrets);

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -14,6 +14,11 @@ export type PiProviderOptions = {
   /** User-selected profile; omitted inherits PI_CODING_AGENT_DIR, then Pi's normal HOME/.pi/agent. */
   agentDir?: string;
   configurationRevision?: string;
+  /** Node-owned settings only. Never populated by a Run. */
+  userEnvironment?: readonly ("development" | "desktop" | "ssh" | "proxy")[];
+  userPath?: string;
+  cleanCommand?: string;
+  catalogCommand?: string;
   /** Version binding for restricted delegation; ordinary operations discover the installed version. */
   expectedVersion?: string; model?: string; resourcesFile?: string; executionMode?: "trusted-local" | "required-isolation";
   chronaExtension: string; webExtension?: string | null; agentUrl?: string;
@@ -75,9 +80,33 @@ export function configurationError(config: PiLaunchConfig): string | null {
 /** Pi-owned environment transported by the host, including the user's selected profile. */
 export const PI_MODEL_ENVIRONMENT_KEYS = ["PI_CODING_AGENT_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "KRILL_API_KEY", "DEEPSEEK_API_KEY"] as const;
 /** Chrona/QQ/database secrets are not inherited. Pi's own model credentials remain its responsibility. */
+const groups = {
+  development: ["USER", "LOGNAME", "SHELL", "TMPDIR", "EDITOR", "VISUAL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "NIX_PATH", "NIX_PROFILES", "NIX_SSL_CERT_FILE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_PAPER", "LC_ADDRESS", "LC_NAME", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION"],
+  desktop: ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"],
+  ssh: ["SSH_AUTH_SOCK"],
+  proxy: ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
+};
 export function piEnvironment(config: PiLaunchConfig): NodeJS.ProcessEnv {
   const allowed = ["HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", ...PI_MODEL_ENVIRONMENT_KEYS];
-  return { ...Object.fromEntries(allowed.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]])), HOME: process.env.HOME || homedir(), PI_CODING_AGENT_DIR: config.agentDir };
+  for (const group of config.options.userEnvironment ?? []) allowed.push(...groups[group]);
+  const env = Object.fromEntries(allowed.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
+  if (config.options.userPath) env.PATH = config.options.userPath;
+  return { ...env, HOME: process.env.HOME || homedir(), PI_CODING_AGENT_DIR: config.agentDir };
+}
+
+/** File identities detect atomic profile switches even when the Pi version is unchanged. */
+export function piRevision(config: PiLaunchConfig, cwd?: string) {
+  const files = [config.command, config.options.catalogCommand, config.options.resourcesFile, config.extension,
+    ...config.resources.extensions, ...config.resources.skills, ...["settings.json", "models.json", "mcp.json", "trust.json", "extensions", "skills"].map(name => join(config.agentDir, name)),
+    ...(cwd ? ["settings.json", "extensions", "skills"].map(name => join(cwd, ".pi", name)) : [])];
+  const hash = createHash("sha256").update(JSON.stringify([cwd, piEnvironment(config)]));
+  for (const path of files) {
+    if (!path) continue;
+    const file = statSync(path, { bigint: true, throwIfNoEntry: false });
+    hash.update(JSON.stringify([path, file && [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String)]));
+  }
+  return hash.digest("hex");
 }
 async function probe(config: PiLaunchConfig): Promise<{ ok: boolean; version: string; error?: string }> {
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { inspectPiLaunch, piEnvironment, piLaunchConfig, PI_MODEL_ENVIRONMENT_KEYS, type PiProviderOptions } from "./pi-launch";
+import { inspectPiLaunch, piEnvironment, piLaunchConfig, piRevision, PI_MODEL_ENVIRONMENT_KEYS, type PiProviderOptions } from "./pi-launch";
 import type { PiProcess, PiProcessInput } from "./pi-process";
 
 async function fixture(mode = "normal") {
@@ -261,6 +261,28 @@ test("[PKIT-012] static checks precede probing and restricted delegation retains
     expect(await inspectPiLaunch(config)).toBeNull();
     expect(config.version).toBe("1.3.9");
   } finally { await f.cleanup(); }
+});
+
+test("[PKIT-012] node environment groups are independent and profile changes invalidate reuse", async () => {
+  const f = await fixture();
+  const keys = ["SHELL", "DISPLAY", "SSH_AUTH_SOCK", "HTTP_PROXY", "CHRONA_REMOTE_TOKEN", "NODE_OPTIONS"];
+  const previous = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  try {
+    for (const key of keys) process.env[key] = "fixture";
+    const config = piLaunchConfig({ ...f.options, userEnvironment: ["development", "desktop"], userPath: "/fixture/bin" });
+    expect(piEnvironment(config)).toMatchObject({ SHELL: "fixture", DISPLAY: "fixture", PATH: "/fixture/bin" });
+    for (const key of keys.slice(2)) expect(piEnvironment(config)[key]).toBeUndefined();
+    const optIn = piEnvironment(piLaunchConfig({ ...f.options, userEnvironment: ["proxy", "ssh"] }));
+    expect(optIn).toMatchObject({ HTTP_PROXY: "fixture", SSH_AUTH_SOCK: "fixture" });
+    expect(optIn.DISPLAY).toBeUndefined();
+    for (const key of keys) expect(piEnvironment(piLaunchConfig(f.options))[key]).toBeUndefined();
+    const initial = piRevision(config);
+    await writeFile(join(config.agentDir, "settings.json"), "{}");
+    expect(piRevision(config)).not.toBe(initial);
+    const updated = piRevision(config);
+    process.env.SHELL = "different";
+    expect(piRevision(config)).not.toBe(updated);
+  } finally { restoreEnvironment(previous); await f.cleanup(); }
 });
 
 test("Pi environment preserves model credentials while filtering host capabilities and injection settings", async () => {

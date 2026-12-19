@@ -7,9 +7,9 @@ import { piTranscriptPage } from "./adapter/pi-transcript";
 import { createPiToolProgress, mergePiSubagentCompletion, projectPiSubagents } from "./adapter/subagent-transcript";
 import type { SubagentProjection } from "../../../internal/contracts/src/steward/index";
 import { findPiSessionFile } from "./adapter/pi-session-resume";
-import { piModelCatalog } from "./adapter/pi-model-catalog";
+import { readPiModelCatalog, piModelCatalogPage } from "./adapter/pi-model-catalog";
 import { launchPiProcess } from "./adapter/pi-process";
-import { inspectPiLaunch, piLaunchConfig } from "./adapter/pi-launch";
+import { inspectPiLaunch, piEnvironment, piLaunchConfig, piRevision } from "./adapter/pi-launch";
 import { modernPi } from "./adapter/pi-resources";
 import type { AgentDriver, LocalProviderDriver, RemoteOutcome, ToolResult } from "../../driver";
 import { digestOf, ProviderError } from "../../shell/operations";
@@ -49,7 +49,8 @@ export function createPiDriver(remote?: RemotePi): LocalProviderDriver<PiProvide
 function createRemotePiDriver({ workspace, receipts, options }: RemotePi): AgentDriver {
   const provider = createPiProvider(options);
   const sessions = createPiSessions();
-  const config = piLaunchConfig(options);
+  const minimal = () => ({ ...options, command: options.cleanCommand ?? options.command, userEnvironment: undefined, userPath: undefined });
+  let catalog: { revision: string; expires: number; pending: ReturnType<typeof readPiModelCatalog> } | undefined;
   const contexts = new Set<string>();
   return {
     commandsVersion: 1,
@@ -58,9 +59,30 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         hostname: hostname(), platform: platform(), workspaceRoot: workspace, beforeAgentStart: true };
     },
     async restrictedConversationVersion(fresh = false) {
+      const config = piLaunchConfig(minimal());
       return modernPi(config.version) && await inspectPiLaunch(config, !fresh, true) === null ? config.version : null;
     },
-    listModels: cursor => piModelCatalog(options, cursor),
+    async piDiagnostics() {
+      const config = piLaunchConfig(minimal());
+      const normal = piLaunchConfig(options);
+      const error = await inspectPiLaunch(normal, true);
+      const env = piEnvironment(normal);
+      const tools = ["git", "bun", "node", "nix", "python3", "ffmpeg", "ffprobe", "rea", "google-chrome", "agent-browser"];
+      return { version: error ? null : normal.version, pin: config.options.expectedVersion ?? "1.5.2",
+        restricted: modernPi(config.version) && await inspectPiLaunch(config, true, true) === null,
+        runtime: !!env.XDG_RUNTIME_DIR, desktop: !!(env.DISPLAY || env.WAYLAND_DISPLAY), ssh: !!env.SSH_AUTH_SOCK,
+        missing: tools.filter(tool => !Bun.which(tool, { PATH: env.PATH ?? "" })) };
+    },
+    async listModels(cursor, cwd) {
+      const normal = piLaunchConfig(options);
+      const revision = piRevision(normal, cwd);
+      if (!catalog || catalog.revision !== revision || catalog.expires <= Date.now()) {
+        const pending = readPiModelCatalog(options, cwd);
+        catalog = { revision, expires: Date.now() + 15_000, pending };
+        void pending.catch(() => { if (catalog?.pending === pending) catalog = undefined; });
+      }
+      return piModelCatalogPage(await catalog.pending, cursor);
+    },
     closeIdle: () => sessions.close(),
     async stopIdle(id, launchId) {
       if (await sessions.stopIdle(id)) return;
@@ -75,7 +97,8 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         ? "Daemon restarted before Pi launched" : "Daemon restarted. Pi descendants are confirmed stopped; the previous turn outcome is unknown." };
     },
     async startSession(run, emit, beforeLaunch, restriction) {
-      if (restriction && (!modernPi(config.version) || restriction.piVersion !== config.version)) {
+      const launchOptions = restriction ? minimal() : options;
+      if (restriction && (!modernPi(restriction.piVersion) || restriction.piVersion !== (launchOptions.expectedVersion ?? "1.5.2"))) {
         throw new ProviderError("conflict", "Restricted Pi version changed");
       }
       if (contexts.has(run.contextKey)) {
@@ -90,7 +113,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
         const cwd = run.cwd ?? context.cwd;
         const launcher = localProcessLauncher(receipts, run.operationId);
         let sessionId = run.sessionId;
-        const backend = sessions.createProvider({ ...options,
+        const backend = sessions.createProvider({ ...launchOptions,
           onSessionIdentified: id => { sessionId = id; }, onSessionReuse: beforeLaunch, launch: input => {
           if (!input.args.includes("--session-dir")) return (options.launch ?? launchPiProcess)(input);
           beforeLaunch();
