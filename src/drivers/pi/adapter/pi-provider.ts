@@ -49,13 +49,14 @@ export function readPiLiveTools(input: { sessionDir: string; runId?: string }) {
   return live ? [...live.calls.values()].flatMap(({ item }) => item.id === input.runId ? [item] : []) : [];
 }
 
-// Never publish incomplete JSON. Expose only a command name or a bounded file path.
+// Only project a bounded first field. Stop code at strings, comments or sensitive names.
 function preview(tool: string, prefix: string, secrets: string[]) {
-  const field = tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
+  const field = tool === 'codemode' ? 'code' : tool === 'bash' ? 'command' : ['read', 'write', 'edit', 'ls', 'find', 'grep'].includes(tool) ? 'path' : null;
   if (!field) return '{}';
-  const match = /^\s*\{\s*"(command|path)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
+  const match = /^\s*\{\s*"(command|path|code)"\s*:\s*"([^"\\\r\n]*)/.exec(prefix);
   if (!match || match[1] !== field) return '{}';
-  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0] : match[2];
+  const value = field === 'command' ? match[2]!.match(/^[\w.-]+/)?.[0]
+    : field === 'code' ? match[2]!.split(/['`/]|password|api[_-]?key|token|secret|bearer|sk-/i, 1)[0] : match[2];
   if (!value || secrets.some(secret => secret && value.includes(secret))) return '{}';
   for (const secret of secrets) {
     for (let n = Math.min(value.length, secret.length - 1); n > 0; n--) if (value.endsWith(secret.slice(0, n))) return '{}';
@@ -513,6 +514,10 @@ class PiRun {
       this.response(event);
       return;
     }
+    // Raw observers mirror the current fragment synchronously, including the last one before a pause.
+    const update = object(event.assistantMessageEvent);
+    const toolUpdate = event.type === 'message_update' && String(update.type).startsWith('toolcall_');
+    if (toolUpdate) this.updateLiveTool(update);
     this.observe(event);
     this.trackSubagents(event);
     switch (event.type) {
@@ -522,9 +527,7 @@ class PiRun {
       case "compaction_start": case "summarization_retry_scheduled": this.sessionSettled = false; this.epoch++; break;
       case "message_start": if (object(event.message).role === "assistant") { this.clearLiveReply(); this.clearLiveTools(); } break;
       case "message_update": {
-        const update = object(event.assistantMessageEvent);
-        if (String(update.type).startsWith('toolcall_')) this.updateLiveTool(update);
-        else this.updateLiveReply(event);
+        if (!toolUpdate) this.updateLiveReply(event);
         break;
       }
       case "tool_execution_start": case "tool_execution_end": {
