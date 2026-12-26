@@ -4,17 +4,19 @@ import { commandDirectory, type ProviderCommandsV1 } from "../../../shell/comman
 import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { providerText } from "../../../../internal/domain/src/steward/provider";
+import { redactSensitiveText } from "../../../../internal/logging/src/redaction";
 import { PiEvents } from "./pi-events";
 import { PiRawRecords, nativeError, nativeRequest, nativeResponse, piRunInput, promptCommands } from "./pi-native";
-import { validatePiSessionResume } from "./pi-session-resume";
-import { piTranscript, PI_TRANSCRIPT_MAX_BYTES } from "./pi-transcript";
-import { runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
+import { findPiSessionFile, validatePiSessionResume } from "./pi-session-resume";
+import { lastCompactedMessage, piTranscript, PI_TRANSCRIPT_MAX_BYTES } from "./pi-transcript";
+import { type SessionEvent, runtimeToolCallSchema, type ProviderAdapter, type ProviderRunInput, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
 import { createLoopbackChannel, type LoopbackChannel } from "@chrona-org/sdk/transport";
 import { createPiCompletion } from "./pi-completion";
 import { launchPiProcess, type PiProcess } from "./pi-process";
 import { supportsLivePiTools } from "./pi-resources";
 import { formatDeferredToolPrompt } from "../../../shell/tool-discovery";
 import { inspectPiLaunch, piArguments, piEnvironment, piLaunchConfig, piRevision, profileOverlaps, type PiLaunchConfig, type PiProviderOptions } from "./pi-launch";
+export const piSessionCommands = [{ name: 'compact', source: 'builtin' }] as const;
 export type { PiProviderOptions } from "./pi-launch";
 
 type Result = Awaited<ReturnType<ProviderAdapter["start"]>["done"]>;
@@ -91,6 +93,9 @@ export async function readPiTranscript(input: { sessionDir: string; limit: numbe
 }
 
 const imagesFor = (images: ProviderRunInput["images"]) => images?.map(image => ({ type: "image", data: image.base64, mimeType: image.mime }));
+function nativeIdle(state: RecordValue) {
+  return state.isStreaming === false && state.isCompacting !== true && state.pendingMessageCount === 0;
+}
 function bounded<T>(request: Promise<T>, ms = 250): Promise<T> {
   return new Promise((resolveRequest, reject) => {
     const timer = setTimeout(() => reject(new Error("Pi control request timed out")), ms);
@@ -136,6 +141,11 @@ class PiRun {
   private sequence = 0;
   private epoch = 0;
   private streaming = false;
+  private compaction?: { id: string; reason?: 'threshold' | 'overflow' | 'manual'; started: number };
+  private compactionCount = 0;
+  private sessionEvents = Promise.resolve();
+  private streamError?: string;
+  private sessionClosed = false;
   private liveText = "";
   private liveAt = "";
   private liveBlock?: string;
@@ -147,7 +157,7 @@ class PiRun {
   private checking = false;
   private nativeInFlight = 0;
   private startup: Promise<void> = Promise.resolve();
-  private resourcesReady: Promise<void> = Promise.resolve();
+  private resourcesReady?: Promise<{ state: RecordValue; commands: ProviderCommandsV1['commands'] }>;
   private templateProfile?: string;
   private commandDirectory?: ProviderCommandsV1;
   private cancellation: Result | null = null;
@@ -190,6 +200,12 @@ class PiRun {
   private redact(text: string) {
     return providerText(stripVTControlCharacters(text), this.secrets, 1000);
   }
+  private failStream(event: string, cause: unknown, prefix = '') {
+    const message = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+    const error = redactSensitiveText(this.redact(message), 1000) || 'Pi event stream is incomplete';
+    console.error(JSON.stringify({ component: 'pi', event, error }));
+    this.streamError ??= (prefix + error).slice(0, 1000);
+  }
   private inactive() { return this.closing !== null || this.settled || this.cancellation !== null; }
   private finalize() {
     if (this.settled) return;
@@ -203,10 +219,14 @@ class PiRun {
     const result = this.closing ?? this.cancellation ?? { outcome: "failed" as const, sessionId: this.sessionId, error: this.redact(`Pi exited before completion. ${this.stderr}`) };
     void (async () => {
       await bounded(this.events?.close() ?? Promise.resolve(), 1000).catch(() => {});
-      let error: string | undefined;
-      try { await this.raw?.close(); await this.output?.close(); }
-      catch (cause) { error = cause instanceof Error ? this.redact(cause.message) : "Pi raw event stream is incomplete"; }
-      this.complete(error ? { ...result, outcome: "failed", error } : result);
+      await bounded(this.sessionEvents, 30_000).catch(() =>
+        this.failStream('session_delivery_timeout', 'Pi session event delivery timed out'));
+      this.sessionClosed = true;
+      for (const [name, stream] of [['raw', this.raw], ['output', this.output]] as const) {
+        try { await stream?.close(); }
+        catch (cause) { this.failStream(`${name}_close_failed`, cause); }
+      }
+      this.complete(this.streamError ? { ...result, outcome: "failed", error: this.streamError } : result);
     })();
   }
   /** Closure uncertainty must never become fulfilled completion. */
@@ -254,8 +274,12 @@ class PiRun {
     });
   }
   private readyToCheck() { return !this.awaitingInitialPrompt && this.sessionSettled && !this.retrying && this.asyncSubagents.size === 0; }
+  private isIdle(version: number, state: RecordValue) {
+    return version === this.epoch && !this.streaming && !this.events?.waiting && nativeIdle(state) &&
+      ![...this.pending.keys()].some(id => !id.startsWith("inspect:")) && this.nativeInFlight === 0;
+  }
   private isComplete(version: number, state: RecordValue) {
-    return version === this.epoch && this.readyToCheck() && !this.streaming && !this.events?.waiting && state.isStreaming === false && state.isCompacting !== true && state.pendingMessageCount === 0 && ![...this.pending.keys()].some(id => !id.startsWith("inspect:")) && this.nativeInFlight === 0;
+    return this.readyToCheck() && this.isIdle(version, state);
   }
   private async checkEnd() {
     if (this.inactive() || !this.readyToCheck() || this.checking) return;
@@ -340,8 +364,7 @@ class PiRun {
           await this.collectUsage(true);
           if (keep) {
             const state = await bounded(this.send("get_state", {}, true));
-            if (state.sessionId !== this.sessionId || state.isStreaming !== false || state.isCompacting === true ||
-              state.pendingMessageCount !== 0 || this.asyncSubagents.size) throw new Error("Pi has not confirmed the turn stopped");
+            if (state.sessionId !== this.sessionId || !nativeIdle(state) || this.asyncSubagents.size) throw new Error("Pi has not confirmed the turn stopped");
             await this.park(this.session!, this.sessions!, this.sessionId!, this.epoch);
             await this.done;
             return response;
@@ -477,6 +500,44 @@ class PiRun {
     liveReplies.set(this.input.sessionDir, { owner: this, item: { id: this.input.runId, at: this.liveAt, kind: "text", partial: true,
       text: providerText(masked.slice(0, end), [], limit, true), ...(thinking ? { thinking: true } : {}) } });
   }
+  private publishSession(value: SessionEvent, kept?: string) {
+    const publish = this.input.events?.session;
+    if (!publish || this.input.resources === 'minimal') return;
+    this.sessionEvents = this.sessionEvents.then(async () => {
+      if (this.sessionClosed) return;
+      if (value.type === 'compaction' && kept && this.sessionId) {
+        const { sessionDir, cwd } = this.input;
+        try {
+          const file = await findPiSessionFile({ sessionDir, sessionId: this.sessionId, cwd });
+          const last = file && await lastCompactedMessage(sessionDir, file, kept);
+          if (last && last.length <= 512) value.lastMessageId = last;
+        } catch { /* Boundary unknown. Keep the original turns visible. */ }
+      }
+      if (!this.sessionClosed) await publish(value);
+    }).catch(cause => this.failStream('session_delivery_failed', cause, 'Pi session event delivery failed: '));
+  }
+  private compactEvent(event: RecordValue) {
+    const reason = event.reason;
+    const current = this.compaction ??= { id: String(++this.compactionCount), started: Date.now(),
+      reason: reason === 'threshold' || reason === 'overflow' || reason === 'manual' ? reason : undefined };
+    const base = { type: 'compaction' as const, id: current.id, reason: current.reason };
+    const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    if (event.type === 'compaction_start') this.publishSession({ ...base, state: 'running' });
+    else if (event.type === 'summarization_retry_scheduled') {
+      this.publishSession({ ...base, state: 'retrying', attempt: count(event.attempt) });
+    } else {
+      this.compaction = undefined;
+      const result = object(event.result), usage = object(result.usage);
+      const summary = typeof result.summary === 'string' ? result.summary : undefined;
+      const state = event.aborted ? 'cancelled' : summary !== undefined && !event.errorMessage ? 'completed' : 'failed';
+      this.publishSession({ ...base, state, durationMs: Math.max(0, Date.now() - current.started), willRetry: event.willRetry === true,
+        tokensBefore: count(result.tokensBefore), estimatedTokensAfter: count(result.estimatedTokensAfter),
+        inputTokens: count(usage.input), outputTokens: count(usage.output),
+        error: typeof event.errorMessage === 'string' ? this.redact(event.errorMessage).slice(0, 500) : undefined,
+        summary: summary && providerText(summary, this.secrets, 4096, true).slice(0, 4096), truncated: !!summary && summary.length > 4096,
+      }, state === 'completed' && typeof result.firstKeptEntryId === 'string' ? result.firstKeptEntryId : undefined);
+    }
+  }
   private observe(event: RecordValue) {
     this.raw?.receive(event);
     this.touch(event);
@@ -524,7 +585,11 @@ class PiRun {
       case "response": this.response(event); break;
       case "agent_start": this.clearLiveReply(); this.streaming = true; this.sessionSettled = false; this.modelError = null; this.epoch++; break;
       case "auto_retry_end": this.retryEnd(event); break;
-      case "compaction_start": case "summarization_retry_scheduled": this.sessionSettled = false; this.epoch++; break;
+      case 'compaction_start': case 'summarization_retry_scheduled':
+        this.sessionSettled = false; this.epoch++;
+        if (event.type === 'compaction_start' || (this.compaction && event.source !== 'branchSummary')) this.compactEvent(event);
+        break;
+      case 'compaction_end': this.compactEvent(event); break;
       case "message_start": if (object(event.message).role === "assistant") { this.clearLiveReply(); this.clearLiveTools(); } break;
       case "message_update": {
         if (!toolUpdate) this.updateLiveReply(event);
@@ -598,11 +663,14 @@ class PiRun {
     const resources = session.resources ??= await this.send("get_commands");
     this.templateProfile = config.agentDir;
     this.commandDirectory = commandDirectory(resources.commands, text => this.redact(text));
+    const commands = this.commandDirectory.commands.filter(item => !piSessionCommands.some(builtin => builtin.name === item.name)).slice(0, 2048);
+    this.publishSession({ type: 'commands', commands });
     const report = this.events?.resources(config.version, resources.commands,
       new Set([config.extension, config.web, ...config.resources.extensions].filter(Boolean)).size);
     if (!session.stats) await report;
     else void report;
     await this.events?.initialize(() => session.stats ? Promise.resolve(session.stats) : this.inspectStats());
+    return { state, commands };
   }
   commands(): ProviderCommandsV1 | null {
     if (this.inactive() || this.session?.owner !== this) return null;
@@ -619,18 +687,41 @@ class PiRun {
     // A fresh state check still protects independently started work and UI replies.
     if (accepted.disposition === "handled" && !this.streaming) { this.sessionSettled = true; this.epoch++; this.pollEnd(0); }
   }
+  private async submitCommand(name: unknown, commands: ProviderCommandsV1['commands']) {
+    const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/u.exec(this.input.prompt);
+    if (typeof name !== 'string' || match?.[1] !== name || this.input.resources === 'minimal') throw Error('Invalid session command');
+    if (name !== 'compact') {
+      if (!commands.some(item => item.name === name)) throw Error('Provider command is no longer available');
+      return this.submitPrompt({ message: this.input.prompt, images: imagesFor(this.input.images) });
+    }
+    if (!this.resumeSessionId || this.input.images?.length) throw Error('Compaction requires an existing session without images');
+    const previous = this.compactionCount;
+    try {
+      const result = await this.send('compact', match[2] ? { customInstructions: match[2] } : {});
+      if (this.compaction || previous === this.compactionCount) this.compactEvent({ type: 'compaction_end', result, reason: 'manual' });
+      if (!this.streaming) { this.sessionSettled = true; this.epoch++; }
+    } catch (error) {
+      if (this.compaction || previous === this.compactionCount) this.compactEvent({ type: 'compaction_end', reason: 'manual',
+        aborted: !!this.cancellation, errorMessage: String(error) });
+      throw error;
+    }
+  }
   private async prompt(config: PiLaunchConfig, warm = false) {
+    const version = this.epoch;
     this.resourcesReady = (async () => {
       if (this.toolChannel && this.sessions) {
         // A new Pi process acknowledges only after session_start handlers run.
         await this.bindTools(this.input.runId, !warm || this.liveTools(config) ? config : undefined, warm ? 1000 : 30_000);
       }
-      await this.loadResources(config);
+      return this.loadResources(config);
     })();
     try {
-      await this.resourcesReady;
+      const { state, commands } = await this.resourcesReady;
       // An extension can start a turn between leases or during prompt preflight.
-      await this.submitPrompt({ message: this.input.prompt, images: imagesFor(this.input.images),
+      if (this.input.providerOptions?.command !== undefined) {
+        if (this.compaction || !this.isIdle(version, state)) throw Error('Session command requires an idle Pi session');
+        await this.submitCommand(this.input.providerOptions.command, commands);
+      } else await this.submitPrompt({ message: this.input.prompt, images: imagesFor(this.input.images),
         ...(warm ? { streamingBehavior: "followUp" } : {}) });
       // Settlement from an extension turn cannot complete this Run before its prompt is accepted.
       this.awaitingInitialPrompt = false;

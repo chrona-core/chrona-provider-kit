@@ -66,7 +66,7 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
     if (event.kind === "tool_call") {
       // Arguments are needed verbatim for delegation. Refuse to persist this call if it contains the daemon credential.
       if (JSON.stringify(event).includes(JSON.stringify(token).slice(1, -1))) throw new ProviderError("invalid", "Tool request contains a transport credential");
-    } else if (event.kind === "transcript_item" || event.kind === "live_partial" || event.kind === "live_tool") {
+    } else if (event.kind === 'session' || event.kind === "transcript_item" || event.kind === "live_partial" || event.kind === "live_tool") {
       event = redactTranscript(event, secrets);
       if (event.kind === "live_tool") {
         event.output = event.output?.slice(0, 24_000);
@@ -134,6 +134,7 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
       const liveTools = request.headers.get("Chrona-Live-Tools") === "1";
       const entry = { launched: false, stopping: false, pending: Promise.resolve().then(() =>
         driver.startSession(approved, event => {
+          if (event.kind === 'session' && request.headers.get('Chrona-Session') !== '1') return;
           if (!argumentsLive) {
             if (event.kind === 'live_tool' && event.draft) return;
             if (event.kind === 'transcript_item' && event.item.kind === 'tool' && event.item.toolPhase) {
@@ -233,6 +234,7 @@ export function createRemoteDaemon({ driver, token, journal, directories, driver
         const workspaceV1 = workspace && request.headers.get("Chrona-Workspace") === "1";
         return Response.json(remoteHealth.parse(redactTranscript({ ...health, ...(drivers && { drivers }),
           ...(commands && { commandsVersion: 1 }),
+          ...(commands && request.headers.get('Chrona-Session') === '1' && { sessionVersion: 1 }),
           ...(commands && request.headers.get('Chrona-Template') === '1' && { templateVersion: 1 }), ...(workspaceV1 && { workspaceVersion: 1 }) }, secrets)));
       }
       if (route === "POST /v1/workspace" && workspace) {

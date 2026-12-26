@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { moduleEventReplySchema, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
 import fc from "fast-check";
-import { piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
+import { lastCompactedMessage, piTranscript, piTranscriptPage, PI_TRANSCRIPT_MAX_BYTES, type PiTranscriptGap } from "./pi-transcript";
 
 const contents = (items: ProviderTranscriptItem[]) => items.map(({ id: _id, ...item }) => {
   if (item.kind === "result" || item.kind === "user") return item;
@@ -64,6 +64,34 @@ test("an empty Pi history has no items, gaps or continuation cursor", async () =
     expect(await piTranscript({ sessionDir, limit: 1 })).toEqual([]);
     expect(await piTranscriptPage({ sessionDir, limit: 1 })).toEqual({ items: [], gaps: [], nextCursor: null });
     expect(await piTranscriptPage({ sessionDir, limit: 1, followFile: "absent.jsonl" })).toEqual({ items: [], gaps: [], nextCursor: null });
+  } finally { await rm(sessionDir, { recursive: true, force: true }); }
+});
+
+test('[CHAT-094] compaction boundaries match visible transcript messages and leave the retained turn intact', async () => {
+  const sessionDir = await mkdtemp(join(tmpdir(), 'chrona-pi-boundary-')), file = 'session.jsonl';
+  try {
+    const entries = [
+      { id: 'first', role: 'user', content: '开始' },
+      { id: 'reply', role: 'assistant', content: 'visible' },
+      { id: 'hidden', role: 'assistant', content: [{ type: 'thinking' }, { type: 'text', text: ' ' }, { type: 'toolCall' }] },
+      { id: 'second', role: 'user', content: 'next' },
+      { id: 'call', role: 'assistant', content: [{ type: 'toolCall', name: 'read' }] },
+      { id: 'result', role: 'toolResult', toolName: 'read', content: 'output' },
+      { id: 'third', role: 'user', content: 'final' },
+      { id: 'oversized', role: 'assistant', content: 'x'.repeat(PI_TRANSCRIPT_MAX_BYTES) },
+      { id: 'fourth', role: 'user', content: 'next' },
+    ];
+    await writeFile(join(sessionDir, file), entries.map(({ id, ...message }) => JSON.stringify({ type: 'message', id, message })).join('\r\n'));
+    const { items, gaps } = await piTranscriptPage({ sessionDir, limit: 20 });
+    expect(gaps).toMatchObject([{ reason: 'item_too_large' }]);
+    const reply = items.find(item => item.kind === 'text')!, call = items.find(item => item.kind === 'tool')!;
+    const boundary = (id: string) => lastCompactedMessage(sessionDir, file, id);
+    expect(await boundary('hidden')).toBeUndefined();
+    expect(await boundary('second')).toBe(reply.messageId);
+    expect(await boundary('result')).toBe(reply.messageId);
+    expect(await boundary('third')).toBe(call.messageId);
+    expect(await boundary('fourth')).toBeUndefined();
+    expect(await boundary('missing')).toBeUndefined();
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 

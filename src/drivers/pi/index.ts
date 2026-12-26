@@ -206,6 +206,7 @@ function createRemotePiDriver({ workspace, receipts, options }: RemotePi): Agent
           providerOptions: restriction ? { ...run.providerOptions, chronaRestrictedDelegation: true } : run.providerOptions,
           tools: run.tools.map(tool => ({ ...tool, reference: randomUUID() })),
           events: {
+            async session(value) { emit({ kind: 'session', value }); },
             async progress() {}, async usage() {}, async resources() {},
             async question() { return { decision: "cancel" }; },
             async raw(event) {

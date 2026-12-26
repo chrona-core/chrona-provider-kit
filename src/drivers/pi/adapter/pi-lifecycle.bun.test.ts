@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { createPiProvider, createPiSessions } from "./pi-provider";
 import { previewTemplate } from './pi-template';
 import { launchPiProcess } from "./pi-process";
+import { PiRawRecords } from './pi-native';
+import * as output from '../../../shell/output';
 import type { ProviderRunInput } from "../../../../internal/contracts/src/steward/index";
 import { buildProcessHelper } from "../../../../internal/process/packages/process/scripts/build-helper";
 
@@ -92,10 +94,25 @@ process.stdin.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\\n
  const c=JSON.parse(buffer.slice(0,n));buffer=buffer.slice(n+1);appendFileSync('commands.jsonl',JSON.stringify(c)+'\\n');
  if(c.type==='get_state'){
   const state={sessionId:'fixture-session',isStreaming:streaming,isCompacting:compacting,pendingMessageCount:queued};
+  if(mode==='busy-compacting')state.isCompacting=true;
+  if(mode==='busy-queued')state.pendingMessageCount=1;
+  if(mode==='busy-streaming')state.isStreaming=true;
   if(mode==='state-injection'&&cycle===1&&!streaming&&!delayedState){delayedState=true;setTimeout(()=>reply(c,state),110)}else reply(c,state);
+ }
+ if(c.type==='get_session_stats')reply(c);
+ if(c.type==='compact'){
+  emit({type:'compaction_start',reason:'manual'});
+  const result={summary:'kept',firstKeptEntryId:'recent',tokensBefore:2000,estimatedTokensAfter:500,usage:{input:1800,output:300}};
+  emit({type:'compaction_end',result,reason:'manual'});
+  reply(c,result);
  }
  if(c.type==='get_commands'){
   if(mode==='metadata-hang')continue;
+  if(mode==='busy-preflight'){emit({type:'compaction_start'});emit({type:'compaction_end'});}
+  if(mode.startsWith('busy-')){reply(c,{commands:[{name:'checks',source:'extension'}]});continue;}
+  if(mode==='directory-limit'){
+   reply(c,{commands:[{name:'compact',source:'extension'},...Array.from({length:2049},(_,index)=>({name:index.toString(36),source:'skill'}))]});continue;
+  }
   if(mode==='commands'){
    reply(c,{commands:[
     {name:'skill:review',source:'skill',sourceInfo:{path:'/private/SKILL.md'},description:'Review changes'},
@@ -110,6 +127,7 @@ process.stdin.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\\n
   reply(c,{commands});
  }
  if(c.type==='prompt'){
+  if(mode==='commands' && c.message==='/checks now'){reply(c,{disposition:'handled'});continue;}
   if(mode==='extension-wake'&&cycle===1){
    // An extension starts a turn after the warm lease's idle snapshot.
    streaming=true;cycle++;emit({type:'agent_start'});
@@ -146,6 +164,116 @@ async function until(predicate: () => Promise<boolean>) {
   for (let i = 0; i < 150; i++) { if (await predicate()) return; await Bun.sleep(10); }
   throw new Error("Fixture did not reach required state");
 }
+
+test('[CHAT-093] provider extension can handle a command without starting a model turn', async () => {
+  const f = await fixture('commands');
+  const result = await f.provider.start({...f.input, providerOptions:{command:'checks'}, prompt:'/checks now'}).done;
+  expect(result.outcome).toBe('finished');
+  expect((await f.commands()).filter(c => c.type === 'prompt')).toMatchObject([{message:'/checks now'}]);
+});
+
+const events: NonNullable<ProviderRunInput['events']> = {
+  async progress() {}, async resources() {}, async usage() {}, async question() { return { decision: 'cancel' }; },
+};
+
+async function sessionFixture(mode: string) {
+  const f = await fixture(mode);
+  await mkdir(f.input.sessionDir);
+  const prefix = JSON.stringify({type:'session',id:'fixture-session',cwd:f.cwd}) + '\n';
+  await writeFile(join(f.input.sessionDir, 'fixture.jsonl'), prefix + [
+    {type:'message', id:'old', message:{role:'assistant', content:'before'}},
+    {type:'message', id:'recent', message:{role:'user', content:'after'}},
+  ].map(item => JSON.stringify(item)).join('\n') + '\n');
+  return { ...f, prefix, input: { ...f.input, sessionId: 'fixture-session' } };
+}
+
+test('[CHAT-093] [CHAT-094] manual session command sends only compact and settles without an assistant turn', async () => {
+  const f = await sessionFixture('manual');
+  const records: unknown[] = [];
+  const result = await f.provider.start({...f.input, providerOptions:{command:'compact'},
+    prompt:'/compact keep details', events:{...events, async session(value){records.push(value);} }}).done;
+  expect(result.outcome).toBe('finished');
+  const commands = await f.commands();
+  expect(commands.filter(c => c.type === 'compact')).toMatchObject([{customInstructions:'keep details'}]);
+  expect(commands.some(c => c.type === 'prompt')).toBe(false);
+  expect(records).toMatchObject([{type:'commands'}, {type:'compaction',state:'running'},
+    {state:'completed', lastMessageId:'fixture.jsonl:' + Buffer.byteLength(f.prefix), inputTokens:1800, outputTokens:300}]);
+});
+
+test.each(['busy-compacting', 'busy-queued', 'busy-streaming', 'busy-preflight'])(
+  '[CHAT-093] session commands reject a busy or stale Pi snapshot (%s)', async mode => {
+    const f = await sessionFixture(mode);
+    const command = mode === 'busy-queued' || mode === 'busy-streaming' ? 'checks' : 'compact';
+    const result = await f.provider.start({ ...f.input, providerOptions: { command }, prompt: `/${command}` }).done;
+    expect(result).toMatchObject({ outcome: 'failed', error: expect.stringContaining('idle') });
+    expect((await f.commands()).some(c => c.type === 'prompt' || c.type === 'compact')).toBe(false);
+  });
+
+test('[CHAT-093] session commands exclude builtins and reject unpublished entries while v1 retains its byte limit', async () => {
+  const f = await fixture('directory-limit');
+  const command = (2048).toString(36);
+  let names: string[] = [], v1Count: number | undefined;
+  const run = f.provider.start({ ...f.input, providerOptions: { command }, prompt: `/${command}`,
+    events: { ...events, async session(value) {
+      if (value.type !== 'commands') return;
+      names = value.commands.map(item => item.name);
+      v1Count = run.commands()?.commands.length;
+    } },
+  });
+  expect(await run.done).toMatchObject({ outcome: 'failed', error: expect.stringContaining('no longer available') });
+  expect(v1Count).toBe(2050);
+  expect(names).toHaveLength(2048);
+  expect(names.at(-1)).toBe((2047).toString(36));
+  expect(names).not.toContain('compact');
+  expect(names).not.toContain(command);
+  expect((await f.commands()).some(c => c.type === 'prompt')).toBe(false);
+});
+
+test.each(['reject', 'timeout', 'raw'])('[CHAT-094] session and diagnostic failures still close both streams once (%s)', async mode => {
+  const f = await sessionFixture('manual');
+  const pending = Promise.withResolvers<void>();
+  const stream = output.createOutput(async () => {}, () => {});
+  const closeOutput = spyOn(stream, 'close');
+  const factory = spyOn(output, 'createOutput').mockReturnValue(stream);
+  const closeRaw = spyOn(PiRawRecords.prototype, 'close');
+  const diagnostics = spyOn(console, 'error').mockImplementation(() => {});
+  if (mode !== 'reject') closeRaw.mockRejectedValue(new Error(`fixture raw failure ${f.input.token}`));
+  if (mode === 'timeout') closeOutput.mockRejectedValue(new Error('fixture output failure token=fixture-value'));
+  const schedule = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(Object.assign((...args: Parameters<typeof setTimeout>) => {
+    const [callback, delay, ...values] = args;
+    return schedule(callback, delay === 30_000 ? 0 : delay, ...values);
+  }, schedule));
+  const received: string[] = [];
+  try {
+    const result = await f.provider.start({ ...f.input, prompt: '/compact', providerOptions: { command: 'compact' },
+      events: { ...events, async raw() {}, async output() {}, async session(value) {
+        received.push(value.type);
+        if (mode === 'reject' && value.type === 'commands') throw new Error(`fixture rejection ${f.input.token} Bearer fixture-value`);
+        if (mode === 'timeout') await pending.promise;
+      } },
+    }).done;
+    expect(result).toMatchObject({ outcome: 'failed', error: mode === 'raw' ? 'fixture raw failure [redacted]'
+      : mode === 'timeout' ? 'Pi session event delivery timed out' : 'Pi session event delivery failed: fixture rejection [redacted] [redacted]' });
+    const logs = diagnostics.mock.calls.map(([line]) => JSON.parse(line));
+    expect(JSON.stringify(logs)).not.toContain(f.input.token);
+    expect(JSON.stringify(logs)).not.toContain('fixture-value');
+    if (mode === 'timeout') expect(logs).toMatchObject([
+      { event: 'session_delivery_timeout' },
+      { event: 'raw_close_failed', error: expect.stringContaining('fixture raw failure') },
+      { event: 'output_close_failed', error: expect.stringContaining('fixture output failure') },
+    ]);
+    if (mode === 'reject') expect(logs).toMatchObject([{ event: 'session_delivery_failed', error: expect.stringContaining('fixture rejection') }]);
+    expect(closeRaw).toHaveBeenCalledTimes(1);
+    expect(closeOutput).toHaveBeenCalledTimes(1);
+    pending.resolve();
+    await Bun.sleep(0);
+    expect(received).toEqual(mode === 'timeout' ? ['commands'] : ['commands', 'compaction', 'compaction']);
+  } finally {
+    pending.resolve();
+    diagnostics.mockRestore(); timer.mockRestore(); closeRaw.mockRestore(); factory.mockRestore(); closeOutput.mockRestore();
+  }
+});
 
 test.each(["settled-gap", "recovery-gap", "retry-gap"])("waits for session settlement across %s", async mode => {
   const f = await fixture(mode);

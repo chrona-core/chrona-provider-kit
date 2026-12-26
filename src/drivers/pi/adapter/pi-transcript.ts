@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { open, readdir } from "node:fs/promises";
+import { open, readdir, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { runtimeBatchDetailsSchema, type ProviderTranscriptItem } from "../../../../internal/contracts/src/steward/index";
@@ -43,6 +43,41 @@ async function filesIn(sessionDir: string, followFile?: string) {
 type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
 type Entry = { type?: string; timestamp?: string; message?: { stopReason?: string; role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
 type Redact = ReturnType<typeof transcriptRedactor>;
+
+// A boundary inside a turn must not hide the retained suffix of that turn.
+// Use the most recent complete assistant message before the kept user input.
+export async function lastCompactedMessage(sessionDir: string, file: string, firstKept: string) {
+  const handle = await open(join(sessionDir, file), 'r');
+  try {
+    const stat = await handle.stat(), redact = transcriptRedactor();
+    let last: number | undefined, complete: number | undefined;
+    for (let base = 0; base < stat.size;) {
+      const data = await readWindow(handle, base, stat.size);
+      let start = 0;
+      for (const { end, gap } of segments(data, base + data.length === stat.size, false, false)) {
+        if (gap) return;
+        const offset = base + start;
+        const entry = JSON.parse(data.toString('utf8', start, end)) as Entry & { id?: string };
+        start = end;
+        const message = entry.type === 'message' ? entry.message : undefined;
+        if (message?.role === 'user') complete = last;
+        if (entry.id === firstKept) {
+          if (complete === undefined) return;
+          // A projected message may still be replaced by an oversized-item gap.
+          const state: Cursor = { v: 1, file, identity: `${stat.dev}:${stat.ino}`, offset: complete, size: stat.size, item: 0, skip: false };
+          const page = scanPage(await readWindow(handle, complete, stat.size), state, stat.size, null, 1, false);
+          const item = page.items[0];
+          return item && 'messageId' in item ? item.messageId : undefined;
+        }
+        if (message?.role === 'assistant') {
+          if (message.stopReason === 'aborted' || message.stopReason === 'error') last = complete;
+          else if (items(entry, `${file}:${offset}`, redact).length) last = offset;
+        }
+      }
+      base += start;
+    }
+  } finally { await handle.close(); }
+}
 
 // Pi persists plugin-private arguments and child details. Only project fields the transcript uses.
 const piBatchDetailsSchema = runtimeBatchDetailsSchema.strip().extend({
@@ -116,6 +151,12 @@ function* segments(data: Buffer, eof: boolean, skipping: boolean, follow: boolea
     yield { end, gap, skip: skipping };
     offset = end;
   }
+}
+async function readWindow(handle: FileHandle, offset: number, size: number) {
+  const buffer = Buffer.alloc(Math.min(READ_BYTES, size - offset));
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+  if (bytesRead !== buffer.length) throw failure("cursor_expired");
+  return buffer;
 }
 function scanPage(data: Buffer, state: Cursor, size: number, nextFileCursor: string | null, limit: number, follow: boolean): PiTranscriptPage {
   const page: PiTranscriptPage = { items: [], gaps: [], nextCursor: null };
@@ -191,10 +232,7 @@ export async function piTranscriptPage({ sessionDir, limit, cursor, followFile }
     const stat = await handle.stat(), identity = `${stat.dev}:${stat.ino}`;
     const state: Cursor = position ?? { v: 1, file, identity, offset: 0, size: stat.size, item: 0, skip: false };
     if (state.identity !== identity || state.offset > stat.size || stat.size < state.size) throw failure("cursor_expired");
-    const buffer = Buffer.alloc(Math.min(READ_BYTES, stat.size - state.offset));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, state.offset);
-    if (bytesRead !== buffer.length) throw failure("cursor_expired");
-    const data = buffer.subarray(0, bytesRead);
+    const data = await readWindow(handle, state.offset, stat.size);
     let nextFileCursor: string | null = null;
     if (fileIndex + 1 < files.length) {
       const nextFile = files[fileIndex + 1], next = await openCursorFile(join(sessionDir, nextFile), position !== undefined);

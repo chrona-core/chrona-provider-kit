@@ -6,22 +6,8 @@ import { z } from "zod";
 import { PreviewAccessError, ProviderError } from "../shell/operations";
 import type { DirectoryBrowser } from "./directories";
 
-export const MAX_FILE_CHUNK_BYTES = 32_768;
-export const fileReadArgs = z.strictObject({
-  path: z.string().min(1).max(4096), baseDir: z.string().min(1).max(4096).optional(),
-  offset: z.number().int().min(0).max(1024 ** 3).default(0),
-  maxBytes: z.number().int().min(1).max(MAX_FILE_CHUNK_BYTES).default(MAX_FILE_CHUNK_BYTES),
-  encoding: z.enum(["auto", "base64"]).default("auto"),
-  revision: z.string().max(160).optional(),
-});
-export const fileReadResult = z.strictObject({
-  resolvedPath: z.string(), name: z.string(), size: z.number().int().nonnegative(), mtime: z.string(), revision: z.string(),
-  kind: z.enum(["text", "image", "binary", "empty"]), mime: z.string(), encoding: z.enum(["utf8", "base64", "none"]),
-  offset: z.number().int().nonnegative(), bytesRead: z.number().int().nonnegative(),
-  nextOffset: z.number().int().nonnegative().nullable(), eof: z.boolean(), chunk: z.string().optional(),
-});
-export type FileReadArgs = z.infer<typeof fileReadArgs>;
-export type FileReadResult = z.infer<typeof fileReadResult>;
+import { fileReadArgs, type FileReadArgs, type FileReadResult } from "./remote-protocol";
+export { fileReadArgs, fileReadResult, MAX_FILE_CHUNK_BYTES, type FileReadArgs, type FileReadResult } from "./remote-protocol";
 
 function within(root: string, path: string) {
   const suffix = relative(root, path);

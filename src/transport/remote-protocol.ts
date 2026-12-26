@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema, subagentProjectionSchema } from "../../internal/contracts/src/steward/index";
+import { sessionEventSchema, runtimeHealthSchema, runtimeOutcomeSchema, runtimeStartSchema, runtimeToolSchema, runtimeTranscriptSchema, subagentProjectionSchema } from "../../internal/contracts/src/steward/index";
 
 export const remoteDriver = z.enum(["pi", "codex"]);
 export type RemoteDriver = z.infer<typeof remoteDriver>;
@@ -36,6 +36,7 @@ export const remoteHealth = runtimeHealthSchema.extend({
   beforeAgentStart: z.literal(true).optional(),
   templateVersion: z.literal(1).optional(),
   commandsVersion: z.literal(1).optional(),
+  sessionVersion: z.literal(1).optional(),
   workspaceVersion: z.literal(1).optional(),
   hostname: z.string().min(1), platform: z.string().min(1), workspaceRoot: z.string().min(1),
   drivers: z.array(z.strictObject({ driver: z.string(), label: z.string(), available: z.boolean(),
@@ -46,7 +47,22 @@ export const remoteEnvironment = z.strictObject({
   hostname: z.string(), platform: z.string(), homeDir: z.string(), defaultCwd: z.string(),
   directoryPolicy,
 });
-export { fileReadArgs, fileReadResult, type FileReadArgs, type FileReadResult } from "./files";
+export const MAX_FILE_CHUNK_BYTES = 32_768;
+export const fileReadArgs = z.strictObject({
+  path: z.string().min(1).max(4096), baseDir: z.string().min(1).max(4096).optional(),
+  offset: z.number().int().min(0).max(1024 ** 3).default(0),
+  maxBytes: z.number().int().min(1).max(MAX_FILE_CHUNK_BYTES).default(MAX_FILE_CHUNK_BYTES),
+  encoding: z.enum(["auto", "base64"]).default("auto"),
+  revision: z.string().max(160).optional(),
+});
+export const fileReadResult = z.strictObject({
+  resolvedPath: z.string(), name: z.string(), size: z.number().int().nonnegative(), mtime: z.string(), revision: z.string(),
+  kind: z.enum(["text", "image", "binary", "empty"]), mime: z.string(), encoding: z.enum(["utf8", "base64", "none"]),
+  offset: z.number().int().nonnegative(), bytesRead: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative().nullable(), eof: z.boolean(), chunk: z.string().optional(),
+});
+export type FileReadArgs = z.infer<typeof fileReadArgs>;
+export type FileReadResult = z.infer<typeof fileReadResult>;
 export const directoryArgs = z.strictObject({ path: z.string().min(1).max(8192).optional(), includeHidden: z.boolean().optional() });
 export const directoryListing = z.strictObject({
   currentPath: z.string(), parentPath: z.string().nullable(),
@@ -57,6 +73,7 @@ export const directoryListing = z.strictObject({
 export const remoteOutcome = runtimeOutcomeSchema.strict();
 export const transcriptItem = runtimeTranscriptSchema.element;
 export const remoteEvent = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal('session'), value: sessionEventSchema }),
   z.object({ kind: z.literal("transcript_item"), item: transcriptItem }).strict(),
   z.object({ kind: z.literal("live_partial"), text: z.string(), thinking: z.literal(true).optional() }).strict(),
   z.object({ kind: z.literal("live_tool"), callId: z.string().min(1).max(200),
