@@ -95,21 +95,27 @@ test('[CHAT-094] compaction boundaries match visible transcript messages and lea
   } finally { await rm(sessionDir, { recursive: true, force: true }); }
 });
 
-test("Pi preserves user input positions while excluding raw prompt and thinking text", async () => {
+test("[PKIT-023] Pi preserves visible thinking and input positions without private metadata", async () => {
   const sessionDir = await mkdtemp("/tmp/chrona-pi-transcript-test-");
   try {
     const entries = [
       { type: "session", id: "s" },
       { type: "message", message: { role: "user", content: "private prompt" } },
-      { type: "message", timestamp: "2026-11-07T12:00:00Z", message: { role: "assistant", content: [{ type: "thinking", thinking: "private thought" }, { type: "text", text: "检查测试" }, { type: "toolCall", id: "tool-call-a", name: "bash", arguments: { command: "bun test" } }] } },
+      { type: "message", timestamp: "2026-11-07T12:00:00Z", message: { role: "assistant", content: [{ type: "thinking", thinking: "Finished checking newline", thinkingSignature: "opaque" }, { type: "thinking", thinking: "hidden", redacted: true }, { type: "thinking", thinking: "  " }, { type: "text", text: "检查测试" }, { type: "toolCall", id: "tool-call-a", name: "bash", arguments: { command: "bun test" } }] } },
       { type: "message", timestamp: "2026-11-07T12:00:01Z", message: { role: "toolResult", toolCallId: "tool-call-a", toolName: "bash", isError: true, content: [{ type: "text", text: "failed" }, { type: "text", text: "reason" }] } },
       { type: "message", timestamp: "2026-11-07T12:00:02Z", message: { role: "user", content: [{ type: "text", text: "private prompt" }] } },
     ];
     await writeFile(join(sessionDir, "session.jsonl"), entries.map(entry => JSON.stringify(entry)).join("\n") + "\nmalformed\nnull\n42\n");
     const result = await piTranscript({ sessionDir, limit: 20 });
     const inputDigest = new Bun.CryptoHasher("sha256").update("private prompt").digest("hex");
+    expect((await pages(sessionDir, 1)).items).toEqual(result.slice(0, -1));
+    const thought = result[1];
+    if (thought?.kind !== "text" || !thought.thinking) throw Error("Missing thinking block");
+    expect(result[2]?.id).toBe(`${thought.messageId}:0`);
+    expect(result[3]?.id).toBe(`${thought.messageId}:1`);
     expect(contents(result)).toEqual([
       { at: "", kind: "user", inputDigest },
+      { at: "2026-11-07T12:00:00Z", kind: "text", thinking: true, text: "Finished checking newline" },
       { at: "2026-11-07T12:00:00Z", kind: "text", text: "检查测试" },
       { at: "2026-11-07T12:00:00Z", kind: "tool", callId: "tool-call-a", tool: "bash", args: '{"command":"bun test"}' },
       { at: "2026-11-07T12:00:01Z", kind: "result", callId: "tool-call-a", tool: "bash", text: "failed\nreason", error: true },

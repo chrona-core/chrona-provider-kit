@@ -40,7 +40,7 @@ async function filesIn(sessionDir: string, followFile?: string) {
   })).filter(name => name.endsWith(".jsonl") && (followFile === undefined || name === followFile)).sort();
 }
 
-type Block = { id?: string; type?: string; text?: string; name?: string; arguments?: unknown };
+type Block = { id?: string; type?: string; text?: string; thinking?: string; redacted?: boolean; name?: string; arguments?: unknown };
 type Entry = { type?: string; timestamp?: string; message?: { stopReason?: string; role?: string; content?: (Block | null)[] | string; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
 type Redact = ReturnType<typeof transcriptRedactor>;
 
@@ -106,6 +106,8 @@ function items(entry: Entry, messageId: string, redact: Redact): ProviderTranscr
     return text ? [{ at, kind: "user", inputDigest: createHash("sha256").update(text).digest("hex") }] : [];
   }
   if (message.role === "assistant") return blocks.flatMap<ProviderTranscriptItem>(block => {
+    if (block.type === "thinking" && !block.redacted && typeof block.thinking === "string" && block.thinking.trim())
+      return [{ at, kind: "text", thinking: true, text: block.thinking, messageId }];
     if (block.type === "text" && block.text?.trim()) return [{ at, kind: "text", text: block.text, messageId }];
     if (block.type === "toolCall" && block.name) return [{ at, kind: "tool", tool: block.name,
       ...(message.stopReason === 'aborted' || message.stopReason === 'error'
@@ -130,9 +132,11 @@ function parse(line: Buffer, file: string, offset: number, redact: Redact): Prov
   if (entry.type === "custom_message") {
     return piSubagentCompletions(entry, entry.timestamp ?? "", recordId, value => redact(value, Number.MAX_SAFE_INTEGER));
   }
-  return items(entry, recordId, redact).map((item, index) => {
+  // Keep existing text and tool IDs stable when replaying older sessions.
+  let index = 0, thought = 0;
+  return items(entry, recordId, redact).map(item => {
     if (item.kind === "user") return { ...item, id: `${recordId}:user` };
-    const id = `${recordId}:${index}`;
+    const id = item.kind === "text" && item.thinking ? `${recordId}:thinking:${thought++}` : `${recordId}:${index++}`;
     return item.kind === "tool" ? { ...item, id, args: redact(item.args, Number.MAX_SAFE_INTEGER) }
       : { ...item, id, text: redact(item.text, Number.MAX_SAFE_INTEGER) };
   });
